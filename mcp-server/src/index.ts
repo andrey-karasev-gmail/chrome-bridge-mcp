@@ -2,11 +2,23 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 
 const WS_PORT = parseInt(process.env.CHROME_BRIDGE_PORT || "9229", 10);
+// When set, the MCP server is served over Streamable HTTP on this port
+// instead of stdio (stdio stays the default when it is unset).
+const HTTP_PORT = process.env.CHROME_BRIDGE_HTTP_PORT
+  ? parseInt(process.env.CHROME_BRIDGE_HTTP_PORT, 10)
+  : undefined;
+// Interface the HTTP server binds to (default: loopback only).
+const HTTP_HOST = process.env.CHROME_BRIDGE_HTTP_HOST || "127.0.0.1";
+// When set, the HTTP endpoint requires `Authorization: Bearer <token>`.
+// Unset = no auth (local use). The token is compared in constant time.
+const HTTP_TOKEN = process.env.CHROME_BRIDGE_TOKEN || undefined;
 
 type PendingRequest = {
   resolve: (result: unknown) => void;
@@ -98,10 +110,14 @@ function sendToExtension(method: string, params: Record<string, unknown> = {}, t
 
 // ─── MCP Server ──────────────────────────────────────────────
 
-const server = new McpServer({
-  name: "chrome-bridge",
-  version: "1.0.0",
-});
+// Every tool handler talks to the extension through the module-level
+// WebSocket bridge above, so a fresh McpServer per HTTP request is cheap
+// and keeps stdio mode (one server, one transport) unchanged.
+function createMcpServer(): McpServer {
+  const server = new McpServer({
+    name: "chrome-bridge",
+    version: "1.0.0",
+  });
 
 server.tool(
   "browser_navigate",
@@ -322,9 +338,109 @@ server.tool(
   }
 );
 
+  return server;
+}
+
+// ─── HTTP transport (Streamable HTTP, stateless) ─────────────
+
+function isAuthorized(req: IncomingMessage): boolean {
+  if (!HTTP_TOKEN) return true;
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return false;
+  const provided = header.slice("Bearer ".length);
+  // Constant-time comparison so the token cannot be probed byte by byte.
+  if (provided.length !== HTTP_TOKEN.length) return false;
+  let diff = 0;
+  for (let i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ HTTP_TOKEN.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      if (chunks.length === 0) {
+        resolve(undefined);
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf-8")));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+  if (pathname !== "/mcp") {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found. MCP endpoint is POST /mcp" }));
+    return;
+  }
+
+  if (!isAuthorized(req)) {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Unauthorized: missing or invalid Bearer token" }));
+    return;
+  }
+
+  // Stateless mode: a fresh transport (and server) per request, no sessions.
+  const server = createMcpServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => {
+    void transport.close();
+    void server.close();
+  });
+  await server.connect(transport);
+
+  try {
+    if (req.method === "POST") {
+      const body = await readJsonBody(req);
+      await transport.handleRequest(req, res, body);
+    } else {
+      // GET (standalone SSE stream) and DELETE go through without a body.
+      await transport.handleRequest(req, res);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!res.headersSent) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32700, message: `Parse error: ${message}` },
+          id: null,
+        })
+      );
+    }
+  }
+}
+
+async function startHttpMode(): Promise<void> {
+  const httpServer = createServer((req, res) => {
+    void handleHttpRequest(req, res);
+  });
+  await new Promise<void>((resolve) => {
+    httpServer.listen(HTTP_PORT, HTTP_HOST, () => resolve());
+  });
+  process.stderr.write(
+    `[chrome-bridge] MCP over Streamable HTTP listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp${HTTP_TOKEN ? " (Bearer auth enabled)" : " (no auth — set CHROME_BRIDGE_TOKEN to require it)"}\n`
+  );
+}
+
 // ─── Start ───────────────────────────────────────────────────
 
 process.stderr.write(`[chrome-bridge] WebSocket server listening on ws://localhost:${WS_PORT}\n`);
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+if (HTTP_PORT !== undefined) {
+  await startHttpMode();
+} else {
+  const transport = new StdioServerTransport();
+  await createMcpServer().connect(transport);
+}
