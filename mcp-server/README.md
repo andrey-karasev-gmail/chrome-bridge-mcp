@@ -88,6 +88,37 @@ CHROME_BRIDGE_PORT=8888 npx @web4w3/chrome-bridge-mcp
 (or right-click the icon → **Options**), enter the port, and press **Save**. The
 extension reconnects immediately — no reload needed. It defaults to `9229`.
 
+
+### 4. Remote access over HTTP (Streamable HTTP)
+
+By default the server speaks MCP over **stdio** — for an AI client running on
+the same machine (Claude Code, Claude Desktop). Set
+`CHROME_BRIDGE_HTTP_PORT` to serve MCP over Streamable HTTP instead, so a
+remote client can reach the server, e.g. through a Cloudflare Tunnel:
+
+```bash
+CHROME_BRIDGE_HTTP_PORT=3000 CHROME_BRIDGE_TOKEN=<secret> npx @web4w3/chrome-bridge-mcp
+```
+
+- Endpoint: `POST /mcp` (`GET` serves the SSE stream). Stateless: every
+  request is handled independently, no sessions are kept.
+- `CHROME_BRIDGE_HTTP_PORT` — HTTP port. When unset, the server runs in stdio
+  mode exactly as before.
+- `CHROME_BRIDGE_HTTP_HOST` — interface to bind (default `127.0.0.1`,
+  loopback only). Set it to `0.0.0.0` only if the tunnel runs on another host.
+- `CHROME_BRIDGE_TOKEN` — when set, every request to `/mcp` must carry
+  `Authorization: Bearer <token>` (401 otherwise). When unset there is no
+  auth — fine on loopback, but always set a token when exposing the server
+  through a tunnel: without it, anyone reaching the endpoint can drive your
+  logged-in browser.
+- The WebSocket bridge for the extension (`localhost:9229`, or
+  `CHROME_BRIDGE_PORT`) starts in both modes — the server must still run on
+  the same machine as the browser.
+
+A remote MCP client that supports Streamable HTTP connects to the tunneled
+URL, e.g. `https://bridge.example.com/mcp` with an `Authorization: Bearer
+<secret>` header (exact config shape depends on the client).
+
 ## Configuration for AI Clients
 
 ### Claude Code (CLI)
@@ -269,6 +300,7 @@ AI calls: browser_screenshot({ savePath: "/tmp/current-page.png" })
 - The WebSocket connection is unencrypted (plain `ws://`) but only accepts local connections
 - The extension requests broad permissions (`activeTab`, `tabs`, `scripting`, `debugger`) because it needs to interact with any page
 - The `debugger` permission is used only for `browser_evaluate` (JavaScript execution)
+- HTTP mode binds loopback (`127.0.0.1`) by default; when exposing it through a tunnel, always set `CHROME_BRIDGE_TOKEN` — without it, anyone reaching the endpoint can drive your logged-in browser
 
 ## License
 
