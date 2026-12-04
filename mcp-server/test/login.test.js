@@ -7,7 +7,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { configureVault } from "../dist/vault.js";
 
-test("browser_login with a test-only mock vault over MCP and Chrome", { timeout: 40000 }, async t => {
+const browser = process.env.CHROME_BRIDGE_TEST_BROWSER ?? "chrome";
+
+test("browser_login with a test-only mock vault over MCP and the configured browser", { timeout: 40000 }, async t => {
   const username = `test-user-${randomUUID()}`;
   const password = `test-pass-${randomUUID()}`;
   const fixture = await readFile(new URL("./login.html", import.meta.url));
@@ -58,7 +60,7 @@ test("browser_login with a test-only mock vault over MCP and Chrome", { timeout:
   t.after(() => client.close());
   await client.connect(transport);
   const call = (name, args) => client.callTool({ name, arguments: args });
-  const connected = await call("browser_connect", { url: "about:blank" });
+  const connected = await call("browser_connect", { url: "about:blank", browser });
   assert.equal(connected.isError, undefined, connected.content[0].text);
   const { session_id, tab_id } = JSON.parse(connected.content[0].text);
 

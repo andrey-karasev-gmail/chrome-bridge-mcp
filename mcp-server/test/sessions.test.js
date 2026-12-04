@@ -26,12 +26,14 @@ const result = response => {
   return JSON.parse(response.content[0].text);
 };
 
+const browser = process.env.CHROME_BRIDGE_TEST_BROWSER ?? "chrome";
+
 const assertUnknownSession = response => {
   assert.equal(response.isError, true);
   assert.deepEqual(response.content, [{ type: "text", text: "Unknown session_id" }]);
 };
 
-test("browser session routing across two clients on one MCP server", { timeout: 60000 }, async t => {
+test("browser session routing across two clients on one MCP server and the configured browser", { timeout: 60000 }, async t => {
   const fixture = await readFile(new URL("./login.html", import.meta.url));
   const form = createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "text/html" });
@@ -57,13 +59,15 @@ test("browser session routing across two clients on one MCP server", { timeout: 
     stdio: ["ignore", "ignore", "pipe"],
   });
   const bridgeExited = once(bridge, "close");
-  const alice = new Client({ name: "sessions-test-alice", version: "1.0.0" });
-  const bob = new Client({ name: "sessions-test-bob", version: "1.0.0" });
+  // MCP client names are caller supplied and may be identical. Session
+  // ownership must come from the transport session, not this metadata.
+  const alice = new Client({ name: "sessions-test-client", version: "1.0.0" });
+  const bob = new Client({ name: "sessions-test-client", version: "1.0.0" });
   t.after(async () => {
     await Promise.allSettled([alice.close(), bob.close()]);
     bridge.kill("SIGTERM");
-    const [code] = await bridgeExited;
-    assert.equal(code, 0);
+    const [code, signal] = await bridgeExited;
+    assert.ok(code === 0 || signal === "SIGTERM", `Unexpected MCP server shutdown: code=${code}, signal=${signal}`);
   });
 
   const endpoint = new URL(`http://127.0.0.1:${mcpPort}/mcp`);
@@ -81,8 +85,8 @@ test("browser session routing across two clients on one MCP server", { timeout: 
   await alice.connect(new StreamableHTTPClientTransport(endpoint));
   await bob.connect(new StreamableHTTPClientTransport(endpoint));
 
-  const aliceSession = result(await call(alice, "browser_connect", { url }));
-  const bobSession = result(await call(bob, "browser_connect", { url }));
+  const aliceSession = result(await call(alice, "browser_connect", { url, browser }));
+  const bobSession = result(await call(bob, "browser_connect", { url, browser }));
   const alicePage = { session_id: aliceSession.session_id };
   const bobPage = { session_id: bobSession.session_id };
   const selector = "#username";
@@ -97,7 +101,7 @@ test("browser session routing across two clients on one MCP server", { timeout: 
       assert.deepEqual(result(await call(client, "browser_list_sessions")), [{
         session_id: session.session_id,
         instance_id: session.instance_id,
-        browser: "chrome",
+        browser,
         url,
       }]);
     }

@@ -180,22 +180,34 @@ async function handleInitializeTab({ url }: { url: string }): Promise<TabTarget>
 }
 
 async function handleNavigate({ tabId, url }: TabTarget & { url: string }): Promise<unknown> {
-  await chrome.tabs.update(tabId, { url });
-
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (result: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve(result);
+    };
     const listener: Parameters<typeof chrome.tabs.onUpdated.addListener>[0] = (updatedTabId, info) => {
       if (updatedTabId === tabId && info.status === "complete") {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve({ success: true, url });
+        finish({ success: true, url });
       }
     };
 
     chrome.tabs.onUpdated.addListener(listener);
 
-    setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
-      resolve({ success: true, url, note: "Navigation initiated (timeout waiting for complete)" });
+    const timer = setTimeout(() => {
+      finish({ success: true, url, note: "Navigation initiated (timeout waiting for complete)" });
     }, 30000);
+
+    void chrome.tabs.update(tabId, { url }).catch((error: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(error);
+    });
   });
 }
 

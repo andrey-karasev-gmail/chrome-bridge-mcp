@@ -23,7 +23,7 @@ type Session = {
   instance_id: string;
   browser: Browser;
   url: string;
-  clientName?: string;
+  ownerId: string;
   tabId?: number;
   socket?: WebSocket;
   stop: (graceful: boolean) => Promise<void>;
@@ -70,17 +70,17 @@ wss.on("connection", (socket, request) => {
   });
 });
 
-export function getSession(sessionId: string, clientName?: string): Session {
+export function getSession(sessionId: string, ownerId: string): Session {
   const session = sessions.get(sessionId);
-  if (!session || session.clientName !== clientName) {
+  if (!session || session.ownerId !== ownerId) {
     throw new Error("Unknown session_id");
   }
   return session;
 }
 
-export function listSessions(clientName?: string) {
+export function listSessions(ownerId: string) {
   return Array.from(sessions.values())
-    .filter((session) => session.clientName === clientName)
+    .filter((session) => session.ownerId === ownerId)
     .map(({ session_id, instance_id, browser, url }) => ({ session_id, instance_id, browser, url }));
 }
 
@@ -211,14 +211,27 @@ async function resolveBrowser(browser: Browser): Promise<string> {
   throw new Error(`${browserNames[browser]} binary ${application.at(-1)} not found in Program Files or LOCALAPPDATA`);
 }
 
-async function killBrowserTree(pid: number, exited: () => boolean): Promise<void> {
+async function killBrowserTree(
+  pid: number,
+  exited: () => boolean,
+  waitForExit: Promise<void>,
+  terminateRoot: () => boolean,
+): Promise<void> {
   if (windows) {
     if (exited()) return;
     try {
       await runFile(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
         ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 10000 });
     } catch (error) {
-      if (!exited()) throw error;
+      // taskkill can report children that exited on their own while the root
+      // browser process is already terminating. Treat that as success once
+      // the root exits, but keep surfacing failures that leave it running.
+      if (!exited()) {
+        await Promise.race([waitForExit, delay(3000)]);
+        if (!exited()) terminateRoot();
+        if (!exited()) await Promise.race([waitForExit, delay(3000)]);
+        if (!exited()) throw error;
+      }
     }
     return;
   }
@@ -229,7 +242,7 @@ async function killBrowserTree(pid: number, exited: () => boolean): Promise<void
   }
 }
 
-export async function connectSession(url: string, browser: string, profile?: string, clientName?: string) {
+export async function connectSession(url: string, browser: string, profile: string | undefined, ownerId: string) {
   if (browser !== "chrome" && browser !== "edge" && browser !== "firefox") {
     throw new Error("browser must be chrome, edge, or firefox");
   }
@@ -308,12 +321,12 @@ export async function connectSession(url: string, browser: string, profile?: str
         await Promise.race([exit, delay(3000, undefined, { ref: false })]);
       }
       devTools?.close();
-      if (pid !== undefined) await killBrowserTree(pid, () => exited);
+      if (pid !== undefined) await killBrowserTree(pid, () => exited, exit, () => child.kill());
       await exit;
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     })();
 
-    session = { session_id: randomUUID(), instance_id: `${browser}:${pid}`, browser, url, clientName, stop };
+    session = { session_id: randomUUID(), instance_id: `${browser}:${pid}`, browser, url, ownerId, stop };
     routes.set(route, session);
     void exit.then(() => stop(false)).catch(() => {
       process.stderr.write(`[chrome-bridge] ${name} session cleanup failed\n`);

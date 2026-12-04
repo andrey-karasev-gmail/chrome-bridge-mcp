@@ -40,14 +40,11 @@ function createMcpServer(): McpServer {
     version: "1.0.0",
   });
 
-const clientName = () => {
-  const name = server.server.getClientVersion()?.name;
-  if (name === undefined) {
-    throw new Error("MCP session is not initialized. The client must send initialize first.");
-  }
-  return name;
-};
-const sessionFor = (sessionId: string) => getSession(sessionId, clientName());
+// Client names are descriptive metadata supplied by the peer, not an identity:
+// two independent MCP clients can report the same name. Bind sessions to this
+// server instance, which is created once for each stdio or HTTP MCP session.
+const clientId = randomUUID();
+const sessionFor = (sessionId: string) => getSession(sessionId, clientId);
 const page = (sessionId: string, tabId: number | undefined, method: string, params: Record<string, unknown>, timeoutMs?: number) => {
   const session = sessionFor(sessionId);
   const target = tabId ?? session.tabId;
@@ -64,7 +61,7 @@ server.tool(
     profile: z.string().optional().describe("Template directory name under CHROME_BRIDGE_PROFILE_ROOT"),
   },
   async ({ url, browser = "chrome", profile }) =>
-    textResult(await connectSession(url, browser, profile, clientName()))
+    textResult(await connectSession(url, browser, profile, clientId))
 );
 
 server.tool(
@@ -81,7 +78,7 @@ server.tool(
   "browser_list_sessions",
   "List browser sessions visible to this MCP client",
   {},
-  async () => textResult(listSessions(clientName()))
+  async () => textResult(listSessions(clientId))
 );
 
 const activateTab = async (sessionId: string, tabId: number) => {
