@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bridge login fixture</title>
+<form method="post" action="/login">
+  <label>Username <input id="username" name="username" required></label>
+  <label>Password <input id="password" name="password" type="password" required></label>
+  <button type="submit">Sign in</button>
+</form>
+<script>
+  document.querySelector("form").addEventListener("submit", event => {
+    console.error("ERR_fixture", ...new FormData(event.target).values());
+  });
+</script>

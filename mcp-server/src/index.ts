@@ -3,12 +3,18 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { WebSocketServer, type WebSocket } from "ws";
+import { connectSession, getSession, listSessions, sendToExtension, stopAllSessions } from "./sessions.js";
 
-const WS_PORT = parseInt(process.env.CHROME_BRIDGE_PORT || "9229", 10);
+import { configureVault } from "./vault.js";
+import { configureLogin } from "./login.js";
+
+const login = configureLogin(configureVault());
+
 // When set, the MCP server is served over Streamable HTTP on this port
 // instead of stdio (stdio stays the default when it is unset).
 const HTTP_PORT = process.env.CHROME_BRIDGE_HTTP_PORT
@@ -20,111 +26,94 @@ const HTTP_HOST = process.env.CHROME_BRIDGE_HTTP_HOST || "127.0.0.1";
 // Unset = no auth (local use). The token is compared in constant time.
 const HTTP_TOKEN = process.env.CHROME_BRIDGE_TOKEN || undefined;
 
-type PendingRequest = {
-  resolve: (result: unknown) => void;
-  reject: (error: Error) => void;
-};
+const sessionInput = { session_id: z.string().describe("Session ID returned by browser_connect") };
+const tabIdInput = z.number().int().describe("Tab ID within the session");
+const pageInput = { ...sessionInput, tab_id: tabIdInput.optional() };
 
-// ─── WebSocket Bridge ────────────────────────────────────────
-
-let chromeSocket: WebSocket | null = null;
-const pendingRequests = new Map<number, PendingRequest>();
-let requestId = 0;
-
-const wss = new WebSocketServer({ port: WS_PORT });
-
-wss.on("connection", (ws: WebSocket) => {
-  process.stderr.write("[chrome-bridge] Extension connected\n");
-  chromeSocket = ws;
-
-  ws.on("message", (data: Buffer) => {
-    try {
-      const msg = JSON.parse(data.toString()) as {
-        id?: number;
-        type?: string;
-        error?: string;
-        result?: unknown;
-      };
-
-      if (msg.type === "ping") {
-        ws.send(JSON.stringify({ type: "pong" }));
-        return;
-      }
-
-      if (typeof msg.id !== "number") {
-        return;
-      }
-
-      const pending = pendingRequests.get(msg.id);
-      if (pending) {
-        pendingRequests.delete(msg.id);
-        if (msg.error) {
-          pending.reject(new Error(msg.error));
-        } else {
-          pending.resolve(msg.result);
-        }
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[chrome-bridge] Parse error: ${message}\n`);
-    }
-  });
-
-  ws.on("close", () => {
-    process.stderr.write("[chrome-bridge] Extension disconnected\n");
-    chromeSocket = null;
-    for (const [, pending] of pendingRequests) {
-      pending.reject(new Error("Extension disconnected"));
-    }
-    pendingRequests.clear();
-  });
-});
-
-function sendToExtension(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    if (!chromeSocket || chromeSocket.readyState !== 1) {
-      reject(new Error("Chrome extension not connected. Make sure the extension is installed and active."));
-      return;
-    }
-
-    const id = ++requestId;
-    const timer = setTimeout(() => {
-      pendingRequests.delete(id);
-      reject(new Error(`Request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    pendingRequests.set(id, {
-      resolve: (result: unknown) => {
-        clearTimeout(timer);
-        resolve(result);
-      },
-      reject: (err: Error) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    });
-
-    chromeSocket.send(JSON.stringify({ id, method, params }));
-  });
+function textResult(result: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
 }
 
-// ─── MCP Server ──────────────────────────────────────────────
-
-// Every tool handler talks to the extension through the module-level
-// WebSocket bridge above, so a fresh McpServer per HTTP request is cheap
-// and keeps stdio mode (one server, one transport) unchanged.
 function createMcpServer(): McpServer {
   const server = new McpServer({
     name: "chrome-bridge",
     version: "1.0.0",
   });
 
+// Client names are descriptive metadata supplied by the peer, not an identity:
+// two independent MCP clients can report the same name. Bind sessions to this
+// server instance, which is created once for each stdio or HTTP MCP session.
+const clientId = randomUUID();
+const sessionFor = (sessionId: string) => getSession(sessionId, clientId);
+const page = (sessionId: string, tabId: number | undefined, method: string, params: Record<string, unknown>, timeoutMs?: number) => {
+  const session = sessionFor(sessionId);
+  const target = tabId ?? session.tabId;
+  if (target === undefined) throw new Error("No current tab. Supply tab_id or activate a tab in this session.");
+  return sendToExtension(session, method, { ...params, tabId: target }, timeoutMs);
+};
+
+server.tool(
+  "browser_connect",
+  "Launch a new browser instance and open a session at the URL",
+  {
+    url: z.url(),
+    browser: z.string().optional().describe("Browser engine (default: chrome)"),
+    profile: z.string().optional().describe("Template directory name under CHROME_BRIDGE_PROFILE_ROOT"),
+  },
+  async ({ url, browser = "chrome", profile }) =>
+    textResult(await connectSession(url, browser, profile, clientId))
+);
+
+server.tool(
+  "browser_end_session",
+  "End a browser session and its browser instance",
+  { ...sessionInput, graceful: z.boolean().optional() },
+  async ({ session_id, graceful = false }) => {
+    await sessionFor(session_id).stop(graceful);
+    return textResult({ ok: true });
+  }
+);
+
+server.tool(
+  "browser_list_sessions",
+  "List browser sessions visible to this MCP client",
+  {},
+  async () => textResult(listSessions(clientId))
+);
+
+const activateTab = async (sessionId: string, tabId: number) => {
+  const session = sessionFor(sessionId);
+  const result = await sendToExtension(session, "switchTab", { tabId });
+  session.tabId = tabId;
+  return textResult(result);
+};
+
+server.tool(
+  "browser_activate_tab",
+  "Set the current tab within a browser session",
+  { ...sessionInput, tab_id: tabIdInput },
+  async ({ session_id, tab_id }) => activateTab(session_id, tab_id)
+);
+
+server.tool(
+  "browser_login",
+  "Log in to an authorized configured site using the vault in this browser session",
+  { ...sessionInput, site: z.string() },
+  async ({ session_id, site }) => {
+    const session = sessionFor(session_id);
+    const tabId = session.tabId;
+    if (tabId === undefined) throw new Error("No current tab. Activate a tab in this session.");
+    return textResult(await login(site, (method, params, timeout) =>
+      page(session_id, tabId, method, params, timeout)));
+  }
+);
+
 server.tool(
   "browser_navigate",
-  "Navigate the active tab to a URL",
-  { url: z.string().describe("The URL to navigate to") },
-  async ({ url }) => {
-    const result = await sendToExtension("navigate", { url });
+  "Navigate a session tab to a URL",
+  { ...pageInput, url: z.string().describe("The URL to navigate to") },
+  async ({ session_id, tab_id, url }) => {
+    const result = await page(session_id, tab_id, "navigate", { url });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -133,10 +122,11 @@ server.tool(
   "browser_read_page",
   "Read the text content and structure of the current page. Returns a simplified DOM representation.",
   {
+    ...pageInput,
     maxLength: z.number().optional().describe("Max characters to return (default 50000)"),
   },
-  async ({ maxLength }) => {
-    const result = await sendToExtension("readPage", { maxLength: maxLength || 50000 });
+  async ({ session_id, tab_id, maxLength }) => {
+    const result = await page(session_id, tab_id, "readPage", { maxLength: maxLength || 50000 });
     return { content: [{ type: "text", text: typeof result === "string" ? result : JSON.stringify(result) }] };
   }
 );
@@ -145,11 +135,12 @@ server.tool(
   "browser_read_selector",
   "Read the text content of elements matching a CSS selector",
   {
+    ...pageInput,
     selector: z.string().describe("CSS selector to query"),
     property: z.string().optional().describe("Property to read (default: textContent). Options: textContent, innerHTML, outerHTML, value"),
   },
-  async ({ selector, property }) => {
-    const result = await sendToExtension("readSelector", { selector, property: property || "textContent" });
+  async ({ session_id, tab_id, selector, property }) => {
+    const result = await page(session_id, tab_id, "readSelector", { selector, property: property || "textContent" });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -158,11 +149,12 @@ server.tool(
   "browser_click",
   "Click an element matching a CSS selector",
   {
+    ...pageInput,
     selector: z.string().describe("CSS selector of the element to click"),
     index: z.number().optional().describe("If multiple elements match, click the nth one (0-based, default 0)"),
   },
-  async ({ selector, index }) => {
-    const result = await sendToExtension("click", { selector, index: index || 0 });
+  async ({ session_id, tab_id, selector, index }) => {
+    const result = await page(session_id, tab_id, "click", { selector, index: index || 0 });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -171,24 +163,26 @@ server.tool(
   "browser_type",
   "Type text into an input element matching a CSS selector",
   {
+    ...pageInput,
     selector: z.string().describe("CSS selector of the input element"),
     text: z.string().describe("Text to type"),
     clear: z.boolean().optional().describe("Clear the field before typing (default true)"),
   },
-  async ({ selector, text, clear }) => {
-    const result = await sendToExtension("type", { selector, text, clear: clear !== false });
+  async ({ session_id, tab_id, selector, text, clear }) => {
+    const result = await page(session_id, tab_id, "type", { selector, text, clear: clear !== false });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
 
 server.tool(
   "browser_screenshot",
-  "Take a screenshot of the visible area of the active tab",
+  "Take a screenshot of the visible area of a session tab",
   {
+    ...pageInput,
     savePath: z.string().optional().describe("Optional file path to save the screenshot PNG to disk"),
   },
-  async ({ savePath }) => {
-    const result = (await sendToExtension("screenshot", {})) as { data?: string };
+  async ({ session_id, tab_id, savePath }) => {
+    const result = (await page(session_id, tab_id, "screenshot", {})) as { data?: string };
     if (!result.data) {
       throw new Error("Screenshot response missing image data");
     }
@@ -208,14 +202,15 @@ server.tool(
 
 server.tool(
   "browser_evaluate",
-  "Execute JavaScript in the context of the active tab's page. Supports `return` and `await`.",
+  "Execute JavaScript in the context of the session tab's page. Supports `return` and `await`.",
   {
+    ...pageInput,
     code: z.string().describe("JavaScript code to execute. Use `return` for a value. `await` is supported."),
     timeoutMs: z.number().optional().describe("Timeout in milliseconds (default 25000). The call always resolves within this window."),
   },
-  async ({ code, timeoutMs }) => {
+  async ({ session_id, tab_id, code, timeoutMs }) => {
     const ms = timeoutMs ?? 25000;
-    const result = await sendToExtension("evaluate", { code, timeoutMs: ms }, ms + 5000);
+    const result = await page(session_id, tab_id, "evaluate", { code, timeoutMs: ms }, ms + 5000);
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -224,70 +219,59 @@ server.tool(
   "browser_set_file_input",
   "Set files on a file input element using Chrome DevTools Protocol (bypasses the OS file picker)",
   {
+    ...pageInput,
     files: z.array(z.string()).describe("Absolute file paths to set on the input element"),
     selector: z.string().optional().describe("CSS selector for the file input (default: input[type='file'])"),
   },
-  async ({ files, selector }) => {
-    const result = await sendToExtension("setFileInputFiles", { files, selector });
+  async ({ session_id, tab_id, files, selector }) => {
+    const result = await page(session_id, tab_id, "setFileInputFiles", { files, selector });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
 
 server.tool(
   "browser_force_detach_debugger",
-  "Force-detach any Chrome DevTools Protocol debugger session from the active tab. Use this to recover from a stuck debugger.",
-  {
-    tabId: z.number().optional().describe("Tab ID to detach from (default: active tab)"),
-  },
-  async ({ tabId }) => {
-    const result = await sendToExtension("forceDetach", { tabId });
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
-  }
+  "Force-detach the debugger from a tab in the session",
+  { ...pageInput, tabId: tabIdInput.optional() },
+  async ({ session_id, tab_id, tabId }) =>
+    textResult(await page(session_id, tab_id ?? tabId, "forceDetach", {}))
 );
 
 server.tool(
   "browser_list_tabs",
-  "List all open browser tabs",
-  {},
-  async () => {
-    const result = await sendToExtension("listTabs", {});
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
-  }
+  "List open tabs in the session",
+  sessionInput,
+  async ({ session_id }) => textResult(await sendToExtension(sessionFor(session_id), "listTabs", {}))
 );
 
 server.tool(
   "browser_switch_tab",
-  "Switch to a specific browser tab by its ID",
-  {
-    tabId: z.number().describe("The tab ID to switch to (from browser_list_tabs)"),
-  },
-  async ({ tabId }) => {
-    const result = await sendToExtension("switchTab", { tabId });
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
-  }
+  "Switch the current tab within the session",
+  { ...sessionInput, tabId: tabIdInput },
+  async ({ session_id, tabId }) => activateTab(session_id, tabId)
 );
 
 server.tool(
   "browser_new_tab",
-  "Open a new browser tab with an optional URL",
-  {
-    url: z.string().optional().describe("The URL to open (default: new tab page)"),
-  },
-  async ({ url }) => {
-    const result = await sendToExtension("newTab", { url });
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  "Open and activate a tab within the session",
+  { ...sessionInput, url: z.string().optional() },
+  async ({ session_id, url }) => {
+    const session = sessionFor(session_id);
+    const result = await sendToExtension(session, "newTab", { url }) as { tabId: number };
+    session.tabId = result.tabId;
+    return textResult(result);
   }
 );
 
 server.tool(
   "browser_close_tab",
-  "Close a browser tab by its ID (default: the active tab)",
-  {
-    tabId: z.number().optional().describe("The tab ID to close (from browser_list_tabs); default: active tab"),
-  },
-  async ({ tabId }) => {
-    const result = await sendToExtension("closeTab", { tabId });
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  "Close a tab within the session",
+  { ...sessionInput, tab_id: tabIdInput },
+  async ({ session_id, tab_id }) => {
+    const session = sessionFor(session_id);
+    const result = await sendToExtension(session, "closeTab", { tabId: tab_id });
+    if (session.tabId === tab_id) session.tabId = undefined;
+    return textResult(result);
   }
 );
 
@@ -295,6 +279,7 @@ server.tool(
   "browser_press_key",
   "Dispatch a keyboard event on the active element or a specific selector",
   {
+    ...pageInput,
     key: z.string().describe("Key to press (e.g., 'Enter', 'Tab', 'Escape', 'a')"),
     selector: z.string().optional().describe("CSS selector to target (default: document.activeElement)"),
     modifiers: z
@@ -307,8 +292,8 @@ server.tool(
       .optional()
       .describe("Modifier keys to hold"),
   },
-  async ({ key, selector, modifiers }) => {
-    const result = await sendToExtension("pressKey", { key, selector, modifiers });
+  async ({ session_id, tab_id, key, selector, modifiers }) => {
+    const result = await page(session_id, tab_id, "pressKey", { key, selector, modifiers });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -317,11 +302,12 @@ server.tool(
   "browser_wait_for",
   "Wait for an element matching a selector to appear in the DOM",
   {
+    ...pageInput,
     selector: z.string().describe("CSS selector to wait for"),
     timeout: z.number().optional().describe("Timeout in milliseconds (default 10000)"),
   },
-  async ({ selector, timeout }) => {
-    const result = await sendToExtension("waitFor", { selector, timeout: timeout || 10000 });
+  async ({ session_id, tab_id, selector, timeout }) => {
+    const result = await page(session_id, tab_id, "waitFor", { selector, timeout: timeout || 10000 });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   }
 );
@@ -341,7 +327,12 @@ server.tool(
   return server;
 }
 
-// ─── HTTP transport (Streamable HTTP, stateless) ─────────────
+// ─── HTTP transport (Streamable HTTP) ───────────────────────
+
+const httpSessions = new Map<string, {
+  server: McpServer;
+  transport: StreamableHTTPServerTransport;
+}>();
 
 function isAuthorized(req: IncomingMessage): boolean {
   if (!HTTP_TOKEN) return true;
@@ -380,7 +371,7 @@ async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Pro
   const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
   if (pathname !== "/mcp") {
     res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Not found. MCP endpoint is POST /mcp" }));
+    res.end(JSON.stringify({ error: "Not found. MCP endpoint is /mcp" }));
     return;
   }
 
@@ -390,22 +381,49 @@ async function handleHttpRequest(req: IncomingMessage, res: ServerResponse): Pro
     return;
   }
 
-  // Stateless mode: a fresh transport (and server) per request, no sessions.
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  res.on("close", () => {
-    void transport.close();
-    void server.close();
-  });
-  await server.connect(transport);
-
   try {
-    if (req.method === "POST") {
-      const body = await readJsonBody(req);
+    const sessionId = req.headers["mcp-session-id"];
+    if (sessionId !== undefined) {
+      const session = typeof sessionId === "string" ? httpSessions.get(sessionId) : undefined;
+      if (session) {
+        await session.transport.handleRequest(req, res);
+      } else {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "Session not found" },
+          id: null,
+        }));
+      }
+      return;
+    }
+
+    const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+    if (!isInitializeRequest(body)) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "MCP session is not initialized. The client must send initialize first." },
+        id: null,
+      }));
+      return;
+    }
+
+    const server = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: randomUUID,
+      onsessioninitialized: (id) => {
+        httpSessions.set(id, { server, transport });
+      },
+    });
+    transport.onclose = () => {
+      if (transport.sessionId !== undefined) httpSessions.delete(transport.sessionId);
+    };
+    await server.connect(transport);
+    try {
       await transport.handleRequest(req, res, body);
-    } else {
-      // GET (standalone SSE stream) and DELETE go through without a body.
-      await transport.handleRequest(req, res);
+    } finally {
+      if (transport.sessionId === undefined) await server.close();
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -436,11 +454,18 @@ async function startHttpMode(): Promise<void> {
 
 // ─── Start ───────────────────────────────────────────────────
 
-process.stderr.write(`[chrome-bridge] WebSocket server listening on ws://localhost:${WS_PORT}\n`);
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    void stopAllSessions().then(() => process.exit(0), () => process.exit(1));
+  });
+}
 
 if (HTTP_PORT !== undefined) {
   await startHttpMode();
 } else {
   const transport = new StdioServerTransport();
+  process.stdin.once("end", () => {
+    void stopAllSessions().then(() => process.exit(0), () => process.exit(1));
+  });
   await createMcpServer().connect(transport);
 }
