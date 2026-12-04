@@ -42,6 +42,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // ─── WebSocket Connection ────────────────────────────────────
 
 async function getWsUrl(): Promise<string> {
+  const config = await fetch(chrome.runtime.getURL("bridge-instance.json"))
+    .then((response) => response.ok ? response.json() as Promise<{ url: string }> : undefined)
+    .catch(() => undefined);
+  if (config) return config.url;
   const { wsPort } = await chrome.storage.local.get({ wsPort: DEFAULT_PORT });
   return `ws://localhost:${wsPort}`;
 }
@@ -51,15 +55,18 @@ async function connect(): Promise<void> {
     return;
   }
 
-  ws = new WebSocket(await getWsUrl());
+  const url = await getWsUrl();
+  if (ws && ws.readyState < WebSocket.CLOSING) return;
+  const socket = new WebSocket(url);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
     connected = true;
     console.log("[chrome-bridge] Connected to MCP server");
     updateBadge(" ", "#4CAF50");
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
     connected = false;
     if (messageBadgeResetTimer !== null) {
       clearTimeout(messageBadgeResetTimer);
@@ -70,12 +77,11 @@ async function connect(): Promise<void> {
     setTimeout(connect, RECONNECT_DELAY);
   };
 
-  ws.onerror = (err) => {
-    console.error("[chrome-bridge] WebSocket error:", err);
-    ws?.close();
+  socket.onerror = () => {
+    socket.close();
   };
 
-  ws.onmessage = async (event) => {
+  socket.onmessage = async (event) => {
     try {
       const msg = JSON.parse(event.data as string) as JsonRpcMessage;
       if (msg.type === "pong") {
@@ -88,10 +94,10 @@ async function connect(): Promise<void> {
 
       try {
         result = await handleMethod(method, params);
-        ws?.send(JSON.stringify({ id, result }));
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, result }));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        ws?.send(JSON.stringify({ id, error: message }));
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, error: message }));
       }
     } catch (err) {
       console.error("[chrome-bridge] Message handling error:", err);
@@ -123,20 +129,22 @@ function flashMessageActivityBadge(): void {
 
 async function handleMethod(method: string | undefined, params: unknown): Promise<unknown> {
   switch (method) {
+    case "initializeTab":
+      return handleInitializeTab(params as { url: string });
     case "navigate":
-      return handleNavigate(params as { url: string });
+      return handleNavigate(params as TabTarget & { url: string });
     case "readPage":
-      return handleReadPage(params as { maxLength?: number });
+      return handleReadPage(params as TabTarget & { maxLength?: number });
     case "readSelector":
-      return handleReadSelector(params as { selector: string; property?: string });
+      return handleReadSelector(params as TabTarget & { selector: string; property?: string });
     case "click":
-      return handleClick(params as { selector: string; index?: number });
+      return handleClick(params as TabTarget & { selector: string; index?: number; expectedOrigin?: string });
     case "type":
-      return handleType(params as { selector: string; text: string; clear?: boolean });
+      return handleType(params as TabTarget & { selector: string; text: string; clear?: boolean; expectedOrigin?: string });
     case "screenshot":
-      return handleScreenshot();
+      return handleScreenshot(params as TabTarget);
     case "evaluate":
-      return handleEvaluate(params as { code: string; timeoutMs?: number });
+      return handleEvaluate(params as TabTarget & { code: string; timeoutMs?: number });
     case "listTabs":
       return handleListTabs();
     case "switchTab":
@@ -144,31 +152,34 @@ async function handleMethod(method: string | undefined, params: unknown): Promis
     case "newTab":
       return handleNewTab(params as { url?: string });
     case "closeTab":
-      return handleCloseTab(params as { tabId?: number });
+      return handleCloseTab(params as TabTarget);
     case "pressKey":
-      return handlePressKey(params as { key: string; selector?: string; modifiers?: KeyModifiers });
+      return handlePressKey(params as TabTarget & { key: string; selector?: string; modifiers?: KeyModifiers });
     case "waitFor":
-      return handleWaitFor(params as { selector: string; timeout?: number });
+      return handleWaitFor(params as TabTarget & { selector: string; timeout?: number });
     case "setFileInputFiles":
-      return handleSetFileInputFiles(params as { selector?: string; files: string[] });
+      return handleSetFileInputFiles(params as TabTarget & { selector?: string; files: string[] });
     case "forceDetach":
-      return handleForceDetach((params as { tabId?: number }) || {});
+      return handleForceDetach(params as TabTarget);
     default:
       throw new Error(`Unknown method: ${method}`);
   }
 }
 
-async function getActiveTab(): Promise<chrome.tabs.Tab> {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id === undefined) {
-    throw new Error("No active tab found");
+type TabTarget = { tabId: number };
+
+async function handleInitializeTab({ url }: { url: string }): Promise<TabTarget> {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (tab?.id !== undefined && (tab.pendingUrl ?? tab.url) === "about:blank") {
+    await chrome.tabs.update(tab.id, { url });
+    return { tabId: tab.id };
   }
-  return tab;
+  const opened = await chrome.tabs.create({ url, active: true });
+  if (opened.id === undefined) throw new Error("Chrome did not return a tab ID");
+  return { tabId: opened.id };
 }
 
-async function handleNavigate({ url }: { url: string }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleNavigate({ tabId, url }: TabTarget & { url: string }): Promise<unknown> {
   await chrome.tabs.update(tabId, { url });
 
   return new Promise((resolve) => {
@@ -188,9 +199,7 @@ async function handleNavigate({ url }: { url: string }): Promise<unknown> {
   });
 }
 
-async function handleReadPage({ maxLength }: { maxLength?: number }): Promise<string> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleReadPage({ tabId, maxLength }: TabTarget & { maxLength?: number }): Promise<string> {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
     func: (maxLen: number) => {
@@ -271,9 +280,7 @@ async function handleReadPage({ maxLength }: { maxLength?: number }): Promise<st
   return (result?.result as string) || "";
 }
 
-async function handleReadSelector({ selector, property }: { selector: string; property?: string }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleReadSelector({ tabId, selector, property }: TabTarget & { selector: string; property?: string }): Promise<unknown> {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
     func: (sel: string, prop: string) => {
@@ -303,12 +310,11 @@ async function handleReadSelector({ selector, property }: { selector: string; pr
   return result?.result;
 }
 
-async function handleClick({ selector, index }: { selector: string; index?: number }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleClick({ tabId, selector, index, expectedOrigin }: TabTarget & { selector: string; index?: number; expectedOrigin?: string }): Promise<unknown> {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: (sel: string, idx: number) => {
+    func: (sel: string, idx: number, origin: string | null) => {
+      if (origin && location.origin !== origin) return { success: false };
       const elements = document.querySelectorAll(sel);
       if (elements.length === 0) {
         return { success: false, error: `No elements found for: ${sel}` };
@@ -322,22 +328,22 @@ async function handleClick({ selector, index }: { selector: string; index?: numb
       el.scrollIntoView({ block: "center" });
       el.focus();
       el.click();
+      if (origin) return { success: true };
       el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
 
       return { success: true, clicked: el.tagName.toLowerCase(), text: el.textContent?.trim().slice(0, 100) };
     },
-    args: [selector, index || 0],
+    args: [selector, index || 0, expectedOrigin ?? null],
   });
 
   return result?.result;
 }
 
-async function handleType({ selector, text, clear }: { selector: string; text: string; clear?: boolean }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleType({ tabId, selector, text, clear, expectedOrigin }: TabTarget & { selector: string; text: string; clear?: boolean; expectedOrigin?: string }): Promise<unknown> {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: (sel: string, txt: string, shouldClear: boolean) => {
+    func: (sel: string, txt: string, shouldClear: boolean, origin: string | null) => {
+      if (origin && location.origin !== origin) return { success: false };
       const el = document.querySelector(sel) as
         | (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)
         | null;
@@ -368,25 +374,29 @@ async function handleType({ selector, text, clear }: { selector: string; text: s
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
 
+      if (origin) return { success: true };
       return { success: true, selector: sel, typed: txt.slice(0, 50) };
     },
-    args: [selector, text, clear !== false],
+    args: [selector, text, clear !== false, expectedOrigin ?? null],
   });
 
   return result?.result;
 }
 
-async function handleScreenshot(): Promise<{ data: string }> {
-  const tab = await getActiveTab();
-  const windowId = tab.windowId;
-  const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
-  const base64 = dataUrl.replace(/^data:image\/png;base64,/, "");
-  return { data: base64 };
+async function handleScreenshot({ tabId }: TabTarget): Promise<{ data: string }> {
+  const target = { tabId };
+  await chrome.debugger.attach(target, "1.3");
+  try {
+    return await chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
+      format: "png",
+      captureBeyondViewport: false,
+    }) as { data: string };
+  } finally {
+    await chrome.debugger.detach(target).catch(() => {});
+  }
 }
 
-async function handleEvaluate({ code, timeoutMs = 25000 }: { code: string; timeoutMs?: number }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleEvaluate({ tabId, code, timeoutMs = 25000 }: TabTarget & { code: string; timeoutMs?: number }): Promise<unknown> {
 
   try {
     const [{ result }] = await chrome.scripting.executeScript({
@@ -425,9 +435,7 @@ async function handleEvaluate({ code, timeoutMs = 25000 }: { code: string; timeo
   }
 }
 
-async function handleSetFileInputFiles({ selector, files }: { selector?: string; files: string[] }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleSetFileInputFiles({ tabId, selector, files }: TabTarget & { selector?: string; files: string[] }): Promise<unknown> {
   const debugTarget = { tabId };
 
   try {
@@ -464,14 +472,12 @@ async function handleSetFileInputFiles({ selector, files }: { selector?: string;
   }
 }
 
-async function handleForceDetach({ tabId }: { tabId?: number } = {}): Promise<unknown> {
-  const tab = tabId ? await chrome.tabs.get(tabId) : await getActiveTab();
-  const currentTabId = tab.id as number;
-  const debugTarget = { tabId: currentTabId };
+async function handleForceDetach({ tabId }: TabTarget): Promise<unknown> {
+  const debugTarget = { tabId };
 
   try {
     await chrome.debugger.detach(debugTarget);
-    return { success: true, tabId: currentTabId };
+    return { success: true, tabId };
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return { success: false, error: message };
@@ -503,28 +509,22 @@ async function handleNewTab({ url }: { url?: string }): Promise<unknown> {
   return { success: true, tabId: tab.id, url: tab.pendingUrl || tab.url };
 }
 
-async function handleCloseTab({ tabId }: { tabId?: number }): Promise<unknown> {
-  const id = tabId ?? (await getActiveTab()).id;
-  if (id === undefined) {
-    throw new Error("No active tab found");
-  }
-
-  const tab = await chrome.tabs.get(id);
-  await chrome.tabs.remove(id);
-  return { success: true, tabId: id, title: tab.title, url: tab.url };
+async function handleCloseTab({ tabId }: TabTarget): Promise<unknown> {
+  const tab = await chrome.tabs.get(tabId);
+  await chrome.tabs.remove(tabId);
+  return { success: true, tabId, title: tab.title, url: tab.url };
 }
 
 async function handlePressKey({
+  tabId,
   key,
   selector,
   modifiers,
-}: {
+}: TabTarget & {
   key: string;
   selector?: string;
   modifiers?: KeyModifiers;
 }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
     func: (k: string, sel: string | null, mods: KeyModifiers) => {
@@ -556,9 +556,7 @@ async function handlePressKey({
   return result?.result;
 }
 
-async function handleWaitFor({ selector, timeout }: { selector: string; timeout?: number }): Promise<unknown> {
-  const tab = await getActiveTab();
-  const tabId = tab.id as number;
+async function handleWaitFor({ tabId, selector, timeout }: TabTarget & { selector: string; timeout?: number }): Promise<unknown> {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
     func: (sel: string, ms: number) => {
@@ -620,5 +618,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // ─── Init ────────────────────────────────────────────────────
 
+chrome.runtime.onInstalled.addListener(() => { void connect(); });
+chrome.runtime.onStartup.addListener(() => { void connect(); });
 void connect();
 updateBadge(" ", "#FF9800");
