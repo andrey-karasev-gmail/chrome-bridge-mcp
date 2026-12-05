@@ -58,7 +58,7 @@ jobs:
 
       # Publishing uses only the prebuilt archive from the read-only build job.
       - name: Publish to npm
-        run: npm publish artifacts/*.tgz
+        run: npm publish ./artifacts/*.tgz
 
       # Only reached if publish succeeded, so a failed publish never leaves main out of
       # sync with what's actually on the registry. Push uses this workflow's short-lived
