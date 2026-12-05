@@ -15,7 +15,7 @@
     "dev": "npm run dev --workspace mcp-server",
     "build:mcp": "npm run build --workspace mcp-server",
     "build:extension": "npm run build --workspace extension",
-    "test": "node --test mcp-server/test/*.test.js"
+    "test": "node --test --test-concurrency=1 mcp-server/test/*.test.js"
   },
   "devDependencies": {
     "typescript": "^5.9.2"
