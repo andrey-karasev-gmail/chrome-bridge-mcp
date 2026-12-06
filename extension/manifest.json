@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Claude Chrome Bridge",
-  "version": "1.0.0",
-  "description": "Bridges Chrome browser to Claude Code via WebSocket",
+  "name": "AI Chrome Bridge",
+  "version": "1.0.1",
+  "description": "Bridges Chrome to AI assistants through the Chrome Bridge MCP server",
   "permissions": [
     "activeTab",
     "tabs",

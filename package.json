@@ -15,7 +15,9 @@
     "dev": "npm run dev --workspace mcp-server",
     "build:mcp": "npm run build --workspace mcp-server",
     "build:extension": "npm run build --workspace extension",
-    "test": "node --test --test-concurrency=1 mcp-server/test/*.test.js"
+    "test": "node --test --test-concurrency=1 mcp-server/test/*.test.js",
+    "setup:hooks": "git config core.hooksPath .githooks",
+    "bump:extension-patch": "node scripts/bump-extension-patch.mjs"
   },
   "devDependencies": {
     "typescript": "^5.9.2"

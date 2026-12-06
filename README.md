@@ -289,6 +289,9 @@ AI calls: browser_screenshot({ savePath: "/tmp/current-page.png" })
 # Install workspace dependencies
 npm install
 
+# Enable the commit hook that increments the extension patch version
+npm run setup:hooks
+
 # Build all workspace packages
 npm run build
 
@@ -305,6 +308,7 @@ npm run dev
 ```
 
 To modify the extension, edit files in `extension/` and click "Reload" in `chrome://extensions`.
+Each commit increments the extension patch version and stages the matching version fields in the manifest and package files.
 
 ## License
 
