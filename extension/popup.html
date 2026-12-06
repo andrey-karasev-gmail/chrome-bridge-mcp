@@ -35,15 +35,28 @@
       line-height: 1.4;
     }
     .settings-link {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       margin-top: 10px;
-      font-size: 11px;
+      padding: 4px;
       color: #2196F3;
       cursor: pointer;
-      text-decoration: none;
+      background: transparent;
+      border: 0;
     }
     .settings-link:hover {
-      text-decoration: underline;
+      color: #1769aa;
+    }
+    .settings-link:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+    .settings-icon {
+      width: 18px;
+      height: 18px;
+      fill: currentColor;
     }
   </style>
 </head>
@@ -57,7 +70,11 @@
     Connects to the MCP server on <code id="ws-url">ws://localhost:9229</code>.<br>
     Start the server with <code>npm start</code> in the chrome-bridge directory.
   </div>
-  <a class="settings-link" id="settings-link">Settings…</a>
+  <button class="settings-link" id="settings-link" type="button" aria-label="Settings" title="Settings">
+    <svg class="settings-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="M19.14 12.94c.04-.31.06-.62.06-.94s-.02-.63-.07-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.15 7.15 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.59.23-1.14.55-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.64 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.05.31-.08.63-.08.94s.03.63.08.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.61.22l2.39-.96c.49.39 1.04.71 1.63.94l.36 2.54c.04.24.25.42.49.42h3.84c.24 0 .45-.18.49-.42l.36-2.54c.59-.23 1.14-.55 1.63-.94l2.39.96c.23.09.49 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.02-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Z"/>
+    </svg>
+  </button>
   <script src="scripts/popup.js"></script>
 </body>
 </html>
