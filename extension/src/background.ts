@@ -24,6 +24,7 @@ type KeyModifiers = {
 
 let ws: WebSocket | null = null;
 let connected = false;
+let connecting = false;
 let messageBadgeResetTimer: number | null = null;
 
 // ─── Keep-Alive (prevents MV3 service worker termination) ───
@@ -50,59 +51,90 @@ async function getWsUrl(): Promise<string> {
   return `ws://localhost:${wsPort}`;
 }
 
+async function isServerAvailable(url: string): Promise<boolean> {
+  const probeUrl = new URL(url);
+  probeUrl.protocol = probeUrl.protocol === "wss:" ? "https:" : "http:";
+  probeUrl.pathname = "/";
+  probeUrl.search = "";
+  probeUrl.hash = "";
+
+  try {
+    await fetch(probeUrl, {
+      cache: "no-store",
+      mode: "no-cors",
+      signal: AbortSignal.timeout(1000),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function connect(): Promise<void> {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+  if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
     return;
   }
 
-  const url = await getWsUrl();
-  if (ws && ws.readyState < WebSocket.CLOSING) return;
-  const socket = new WebSocket(url);
-  ws = socket;
-
-  socket.onopen = () => {
-    connected = true;
-    console.log("[chrome-bridge] Connected to MCP server");
-    updateBadge(" ", "#4CAF50");
-  };
-
-  socket.onclose = () => {
-    connected = false;
-    if (messageBadgeResetTimer !== null) {
-      clearTimeout(messageBadgeResetTimer);
-      messageBadgeResetTimer = null;
+  connecting = true;
+  try {
+    const url = await getWsUrl();
+    if (ws && ws.readyState < WebSocket.CLOSING) return;
+    if (!(await isServerAvailable(url))) {
+      connected = false;
+      updateBadge(" ", "#F44336");
+      setTimeout(() => { void connect(); }, RECONNECT_DELAY);
+      return;
     }
-    console.log("[chrome-bridge] Disconnected, reconnecting...");
-    updateBadge(" ", "#F44336");
-    setTimeout(connect, RECONNECT_DELAY);
-  };
 
-  socket.onerror = () => {
-    socket.close();
-  };
+    const socket = new WebSocket(url);
+    ws = socket;
 
-  socket.onmessage = async (event) => {
-    try {
-      const msg = JSON.parse(event.data as string) as JsonRpcMessage;
-      if (msg.type === "pong") {
-        return;
+    socket.onopen = () => {
+      connected = true;
+      console.log("[chrome-bridge] Connected to MCP server");
+      updateBadge(" ", "#4CAF50");
+    };
+
+    socket.onclose = () => {
+      connected = false;
+      if (messageBadgeResetTimer !== null) {
+        clearTimeout(messageBadgeResetTimer);
+        messageBadgeResetTimer = null;
       }
+      console.log("[chrome-bridge] Disconnected, reconnecting...");
+      updateBadge(" ", "#F44336");
+      setTimeout(() => { void connect(); }, RECONNECT_DELAY);
+    };
 
-      flashMessageActivityBadge();
-      const { id, method, params } = msg;
-      let result: unknown;
+    socket.onerror = () => {
+      socket.close();
+    };
 
+    socket.onmessage = async (event) => {
       try {
-        result = await handleMethod(method, params);
-        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, result }));
+        const msg = JSON.parse(event.data as string) as JsonRpcMessage;
+        if (msg.type === "pong") {
+          return;
+        }
+
+        flashMessageActivityBadge();
+        const { id, method, params } = msg;
+        let result: unknown;
+
+        try {
+          result = await handleMethod(method, params);
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, result }));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, error: message }));
+        }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, error: message }));
+        console.error("[chrome-bridge] Message handling error:", err);
       }
-    } catch (err) {
-      console.error("[chrome-bridge] Message handling error:", err);
-    }
-  };
+    };
+  } finally {
+    connecting = false;
+  }
 }
 
 function updateBadge(text: string, color: string): void {
