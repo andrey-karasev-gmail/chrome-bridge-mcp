@@ -1,6 +1,6 @@
 # Chrome Bridge MCP
 
-An MCP (Model Context Protocol) server + Chrome extension that lets AI assistants interact with your **real browser** — with your sessions, cookies, and logins intact. No headless browsers, no separate profiles.
+An MCP (Model Context Protocol) server + Chrome extension that lets AI assistants interact with your **real browser** — with your sessions, cookies, and logins intact. MCP-launched sessions use isolated profiles and support both headless and headed mode.
 
 ## Why?
 
@@ -48,7 +48,7 @@ npm run build:extension
 2. Enable **Developer mode** (toggle in the top-right corner)
 3. Click **"Load unpacked"**
 4. Select the `extension/dist/` folder from this repository
-5. The extension icon should appear in your toolbar with an orange badge
+5. The extension icon should appear in your toolbar with a status dot while connecting
 
 ### 3. Start the MCP server
 
@@ -56,10 +56,10 @@ npm run build:extension
 npm start
 ```
 
-The server starts a WebSocket listener on `localhost:9229`. Once the extension connects, the badge turns green.
+The server starts a WebSocket listener on `localhost:9229`. Once the extension connects, the status dot turns green.
 
-The badge is colour-only — it never shows text. Orange means starting up, green means
-connected, red means disconnected, and a brief blue flash marks message activity.
+The extension icon shows a small orange dot while connecting and a green dot while
+connected. A brief blue flash marks message activity. The dot clears while offline.
 
 You can customize the port via environment variable:
 
@@ -213,6 +213,22 @@ Example generic MCP config:
 }
 ```
 
+## Launched browser sessions
+
+Use `browser_connect` with a URL to start an isolated Chrome or Edge session.
+Set `headed: true` to show the browser window, or set `CHROME_BRIDGE_HEADED=1`
+on the server to make headed mode the default. An explicit `headed: false`
+overrides that environment setting. Sessions launch headless by default.
+
+Set an optional `label` such as `finch` or `codex`. The default is the browser name
+followed by the first eight characters of the session ID. Both `browser_connect`
+and `browser_list_sessions` report the label and headed state. In a headed window,
+the extension icon and pinned identity tab use a color derived from the label.
+Hover over the pinned tab to see its label and short session ID.
+
+Call `browser_bring_to_front` with the session ID to restore and focus a headed
+session's window and activate its current working tab.
+
 ## Available Tools
 
 | Tool | Description |
@@ -269,8 +285,8 @@ AI calls: browser_screenshot({ savePath: "/tmp/current-page.png" })
 
 | Problem | Solution |
 |---------|----------|
-| Extension badge is red | Make sure the MCP server is running (`npm start`) |
-| Extension badge is orange | Server is starting up — wait a few seconds |
+| Extension icon has no status dot | Make sure the MCP server is running (`npm start`) |
+| Extension icon has an orange dot | Server is starting up — wait a few seconds |
 | "Chrome extension not connected" error | Open `chrome://extensions`, ensure the extension is enabled and reload it |
 | Port conflict on 9229 | Change it in both places: `CHROME_BRIDGE_PORT=8888 npm start`, then set 8888 in the extension's **Settings** page |
 | Cannot access page content | Some pages (chrome://, extension pages) block content scripts |

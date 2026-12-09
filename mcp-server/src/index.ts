@@ -59,9 +59,11 @@ server.tool(
     url: z.url(),
     browser: z.string().optional().describe("Browser engine (default: chrome)"),
     profile: z.string().optional().describe("Template directory name under CHROME_BRIDGE_PROFILE_ROOT"),
+    label: z.string().optional().describe("Display label for this browser instance"),
+    headed: z.boolean().optional().describe("Show the browser window (default: CHROME_BRIDGE_HEADED=1, otherwise headless)"),
   },
-  async ({ url, browser = "chrome", profile }) =>
-    textResult(await connectSession(url, browser, profile, clientId))
+  async ({ url, browser = "chrome", profile, label, headed }) =>
+    textResult(await connectSession(url, browser, profile, clientId, { label, headed }))
 );
 
 server.tool(
@@ -79,6 +81,19 @@ server.tool(
   "List browser sessions visible to this MCP client",
   {},
   async () => textResult(listSessions(clientId))
+);
+
+server.tool(
+  "browser_bring_to_front",
+  "Restore and focus a headed browser session's window and activate its current tab",
+  sessionInput,
+  async ({ session_id }) => {
+    const session = sessionFor(session_id);
+    if (!session.headed) {
+      return textResult({ success: false, message: "Headed mode is required to bring a browser session to the front." });
+    }
+    return textResult(await page(session_id, undefined, "bringToFront", {}));
+  }
 );
 
 const activateTab = async (sessionId: string, tabId: number) => {

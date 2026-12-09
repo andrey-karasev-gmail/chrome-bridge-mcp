@@ -3,10 +3,14 @@
  * Connects to the MCP server's WebSocket and dispatches commands to content scripts.
  */
 
+import { drawIcon, instanceConfig, instanceTitle } from "./identity.js";
+
 const DEFAULT_PORT = 9229;
 const RECONNECT_DELAY = 3000;
 const KEEPALIVE_INTERVAL = 0.4; // minutes (24 seconds - under the 30s service worker timeout)
 const MESSAGE_ACTIVITY_BADGE_MS = 500;
+const statusDots = { connecting: "#FF9800", connected: "#4CAF50", activity: "#2196F3" };
+let iconColor = "#455A64";
 
 type JsonRpcMessage = {
   id?: number;
@@ -43,10 +47,12 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // ─── WebSocket Connection ────────────────────────────────────
 
 async function getWsUrl(): Promise<string> {
-  const config = await fetch(chrome.runtime.getURL("bridge-instance.json"))
-    .then((response) => response.ok ? response.json() as Promise<{ url: string }> : undefined)
-    .catch(() => undefined);
-  if (config) return config.url;
+  const config = await instanceConfig;
+  if (config) {
+    iconColor = config.color ?? iconColor;
+    if (config.shortSessionId) void chrome.action.setTitle({ title: instanceTitle(config) });
+    return config.url;
+  }
   const { wsPort } = await chrome.storage.local.get({ wsPort: DEFAULT_PORT });
   return `ws://localhost:${wsPort}`;
 }
@@ -76,12 +82,13 @@ async function connect(): Promise<void> {
   }
 
   connecting = true;
+  updateIndicator("connecting");
   try {
     const url = await getWsUrl();
-    if (ws && ws.readyState < WebSocket.CLOSING) return;
+    updateIndicator("connecting");
     if (!(await isServerAvailable(url))) {
       connected = false;
-      updateBadge(" ", "#F44336");
+      updateIndicator();
       setTimeout(() => { void connect(); }, RECONNECT_DELAY);
       return;
     }
@@ -92,7 +99,7 @@ async function connect(): Promise<void> {
     socket.onopen = () => {
       connected = true;
       console.log("[chrome-bridge] Connected to MCP server");
-      updateBadge(" ", "#4CAF50");
+      updateIndicator("connected");
     };
 
     socket.onclose = () => {
@@ -102,7 +109,7 @@ async function connect(): Promise<void> {
         messageBadgeResetTimer = null;
       }
       console.log("[chrome-bridge] Disconnected, reconnecting...");
-      updateBadge(" ", "#F44336");
+      updateIndicator();
       setTimeout(() => { void connect(); }, RECONNECT_DELAY);
     };
 
@@ -132,18 +139,28 @@ async function connect(): Promise<void> {
         console.error("[chrome-bridge] Message handling error:", err);
       }
     };
+  } catch {
+    updateIndicator();
+    setTimeout(() => { void connect(); }, RECONNECT_DELAY);
   } finally {
     connecting = false;
   }
 }
 
-function updateBadge(text: string, color: string): void {
-  chrome.action.setBadgeText({ text });
-  chrome.action.setBadgeBackgroundColor({ color });
+function updateIndicator(status?: keyof typeof statusDots): void {
+  const imageData: Record<number, ImageData> = {};
+  for (const size of [16, 32]) {
+    const ctx = new OffscreenCanvas(size, size).getContext("2d")!;
+    drawIcon(ctx, size, iconColor, status ? statusDots[status] : undefined);
+    imageData[size] = ctx.getImageData(0, 0, size, size);
+  }
+  void chrome.action.setIcon({ imageData }).catch((error) => {
+    console.error("[chrome-bridge] Could not update action icon:", error);
+  });
 }
 
 function flashMessageActivityBadge(): void {
-  updateBadge(" ", "#2196F3");
+  updateIndicator("activity");
 
   if (messageBadgeResetTimer !== null) {
     clearTimeout(messageBadgeResetTimer);
@@ -152,7 +169,7 @@ function flashMessageActivityBadge(): void {
   messageBadgeResetTimer = setTimeout(() => {
     messageBadgeResetTimer = null;
     if (connected && ws && ws.readyState === WebSocket.OPEN) {
-      updateBadge(" ", "#4CAF50");
+      updateIndicator("connected");
     }
   }, MESSAGE_ACTIVITY_BADGE_MS);
 }
@@ -179,6 +196,8 @@ async function handleMethod(method: string | undefined, params: unknown): Promis
       return handleEvaluate(params as TabTarget & { code: string; timeoutMs?: number });
     case "listTabs":
       return handleListTabs();
+    case "bringToFront":
+      return handleBringToFront(params as TabTarget);
     case "switchTab":
       return handleSwitchTab(params as { tabId: number });
     case "newTab":
@@ -201,14 +220,21 @@ async function handleMethod(method: string | undefined, params: unknown): Promis
 type TabTarget = { tabId: number };
 
 async function handleInitializeTab({ url }: { url: string }): Promise<TabTarget> {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (tab?.id !== undefined && (tab.pendingUrl ?? tab.url) === "about:blank") {
-    await chrome.tabs.update(tab.id, { url });
-    return { tabId: tab.id };
+  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = active?.id !== undefined && (active.pendingUrl ?? active.url) === "about:blank"
+    ? await chrome.tabs.update(active.id, { url })
+    : await chrome.tabs.create({ url, active: true });
+  if (tab?.id === undefined) throw new Error("Chrome did not return a tab ID");
+
+  if ((await instanceConfig)?.headed) {
+    await chrome.tabs.create({
+      windowId: tab.windowId,
+      url: chrome.runtime.getURL("instance.html"),
+      pinned: true,
+      active: false,
+    });
   }
-  const opened = await chrome.tabs.create({ url, active: true });
-  if (opened.id === undefined) throw new Error("Chrome did not return a tab ID");
-  return { tabId: opened.id };
+  return { tabId: tab.id };
 }
 
 async function handleNavigate({ tabId, url }: TabTarget & { url: string }): Promise<unknown> {
@@ -548,6 +574,13 @@ async function handleSwitchTab({ tabId }: { tabId: number }): Promise<unknown> {
   return { success: true, tabId, title: tab.title, url: tab.url };
 }
 
+async function handleBringToFront({ tabId }: TabTarget): Promise<unknown> {
+  const tab = await chrome.tabs.get(tabId);
+  await chrome.windows.update(tab.windowId, { focused: true, state: "normal" });
+  await chrome.tabs.update(tabId, { active: true });
+  return { success: true, tabId, windowId: tab.windowId };
+}
+
 async function handleNewTab({ url }: { url?: string }): Promise<unknown> {
   const tab = await chrome.tabs.create({ url: url || "chrome://newtab", active: true });
   return { success: true, tabId: tab.id, url: tab.pendingUrl || tab.url };
@@ -664,5 +697,5 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 chrome.runtime.onInstalled.addListener(() => { void connect(); });
 chrome.runtime.onStartup.addListener(() => { void connect(); });
+void chrome.action.setBadgeText({ text: "" });
 void connect();
-updateBadge(" ", "#FF9800");

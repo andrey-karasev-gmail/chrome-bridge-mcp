@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { access, cp, lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,6 +22,8 @@ type Session = {
   session_id: string;
   instance_id: string;
   browser: Browser;
+  label: string;
+  headed: boolean;
   url: string;
   ownerId: string;
   tabId?: number;
@@ -81,7 +83,7 @@ export function getSession(sessionId: string, ownerId: string): Session {
 export function listSessions(ownerId: string) {
   return Array.from(sessions.values())
     .filter((session) => session.ownerId === ownerId)
-    .map(({ session_id, instance_id, browser, url }) => ({ session_id, instance_id, browser, url }));
+    .map(({ session_id, instance_id, browser, url, label, headed }) => ({ session_id, instance_id, browser, url, label, headed }));
 }
 
 export function sendToExtension(session: Session, method: string, params: Record<string, unknown>, timeoutMs = 30000): Promise<unknown> {
@@ -242,7 +244,7 @@ async function killBrowserTree(
   }
 }
 
-export async function connectSession(url: string, browser: string, profile: string | undefined, ownerId: string) {
+export async function connectSession(url: string, browser: string, profile: string | undefined, ownerId: string, options: { label?: string; headed?: boolean } = {}) {
   if (browser !== "chrome" && browser !== "edge" && browser !== "firefox") {
     throw new Error("browser must be chrome, edge, or firefox");
   }
@@ -254,6 +256,11 @@ export async function connectSession(url: string, browser: string, profile: stri
     throw new Error("url must use http, https, or about");
   }
 
+  const sessionId = randomUUID();
+  const shortSessionId = sessionId.slice(0, 8);
+  const label = options.label ?? `${browser}-${shortSessionId}`;
+  const headed = options.headed ?? process.env.CHROME_BRIDGE_HEADED === "1";
+  const hue = createHash("sha256").update(label).digest().readUInt32BE(0) % 360;
   const directory = await mkdtemp(join(tmpdir(), "chrome-bridge-"));
   const dataDir = join(directory, "profile");
   const extension = join(directory, "extension");
@@ -270,6 +277,7 @@ export async function connectSession(url: string, browser: string, profile: stri
     await cp(bundle, extension, { recursive: true });
     await writeFile(join(extension, "bridge-instance.json"), JSON.stringify({
       url: `ws://127.0.0.1:${wsPort}${route}`,
+      label, shortSessionId, headed, color: `hsl(${hue}, 65%, 42%)`,
     }), { mode: 0o600 });
 
     const env = { ...process.env };
@@ -279,7 +287,7 @@ export async function connectSession(url: string, browser: string, profile: stri
       "--remote-debugging-port", "0", "--profile", dataDir, "--headless", "about:blank",
     ] : [
       `--user-data-dir=${dataDir}`, "--remote-debugging-port=0",
-      "--headless=new", "--enable-unsafe-extension-debugging",
+      ...(headed ? [] : ["--headless=new"]), "--enable-unsafe-extension-debugging",
       // --disable-crashpad-for-testing triggers an FD-ownership crash loop on this host, aborting Chrome mid-launch and closing the DevTools WebSocket.
       "--enable-logging=stderr", "--no-first-run", "--no-default-browser-check",
       ...(windows ? [] : ["--no-sandbox", "--no-zygote", "--disable-dev-shm-usage"]),
@@ -326,7 +334,7 @@ export async function connectSession(url: string, browser: string, profile: stri
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     })();
 
-    session = { session_id: randomUUID(), instance_id: `${browser}:${pid}`, browser, url, ownerId, stop };
+    session = { session_id: sessionId, instance_id: `${browser}:${pid}`, browser, url, ownerId, label, headed, stop };
     routes.set(route, session);
     void exit.then(() => stop(false)).catch(() => {
       process.stderr.write(`[chrome-bridge] ${name} session cleanup failed\n`);
@@ -387,7 +395,7 @@ export async function connectSession(url: string, browser: string, profile: stri
         validId: /^[a-p]{32}$/.test(extensionId),
         installed: diagnostic.extensions.map(({ enabled }) => enabled),
       })}\n`);
-      const { targetId } = await command("Target.createTarget", { url: `${browser}://extensions/` }) as { targetId: string };
+      const { targetId } = await command("Target.createTarget", { url: `${browser}://extensions/`, background: true }) as { targetId: string };
       await delay(700);
       const attached = await command("Target.attachToTarget", { targetId, flatten: true }) as { sessionId: string };
       const errors = await command("Runtime.evaluate", {
@@ -406,7 +414,7 @@ export async function connectSession(url: string, browser: string, profile: stri
       process.stderr.write(`[chrome-bridge] ${stage}: extensions diagnostic failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
     try {
-      const popup = await command("Target.createTarget", { url: `chrome-extension://${extensionId}/popup.html` }) as { targetId: string };
+      const popup = await command("Target.createTarget", { url: `chrome-extension://${extensionId}/popup.html`, background: true }) as { targetId: string };
       await delay(700);
       const popupSession = await command("Target.attachToTarget", { targetId: popup.targetId, flatten: true }) as { sessionId: string };
       const popupStatus = await command("Runtime.evaluate", {
@@ -434,7 +442,7 @@ export async function connectSession(url: string, browser: string, profile: stri
     logStartupDiagnostics = false;
     session.tabId = tabId;
     sessions.set(session.session_id, session);
-    return { session_id: session.session_id, instance_id: session.instance_id, tab_id: tabId };
+    return { session_id: session.session_id, instance_id: session.instance_id, tab_id: tabId, label, headed };
   } catch (error) {
     process.stderr.write(`[chrome-bridge] Could not start ${name} session while ${stage}: ${error instanceof Error ? error.message : String(error)}\n`);
     if (session) await session.stop(false);

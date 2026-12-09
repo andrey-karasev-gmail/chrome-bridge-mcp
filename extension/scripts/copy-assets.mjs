@@ -6,6 +6,6 @@ await cp(new URL("../icons", import.meta.url), new URL("../dist/icons", import.m
   recursive: true,
 });
 
-for (const file of ["manifest.json", "popup.html", "options.html"]) {
+for (const file of ["manifest.json", "popup.html", "options.html", "instance.html"]) {
   await copyFile(new URL(`../${file}`, import.meta.url), new URL(`../dist/${file}`, import.meta.url));
 }
