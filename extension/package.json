@@ -2,6 +2,7 @@
   "name": "extension",
   "version": "1.0.2",
   "private": true,
+  "type": "module",
   "description": "Chrome extension for Chrome Bridge MCP",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs"
