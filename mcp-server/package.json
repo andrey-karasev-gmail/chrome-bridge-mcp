@@ -1,6 +1,6 @@
 {
   "name": "@web4w3/chrome-bridge-mcp",
-  "version": "1.1.4",
+  "version": "1.1.8",
   "description": "MCP server that bridges AI assistants to your real Chrome/Edge browser via a companion extension",
   "type": "module",
   "main": "dist/index.js",
@@ -35,8 +35,8 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@types/node": "^24.3.0",
-    "@types/ws": "^8.18.1",
-    "tsx": "^4.20.5"
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.15"
   }
 }
