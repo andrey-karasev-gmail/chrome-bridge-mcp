@@ -20,6 +20,6 @@
     "bump:extension-patch": "node scripts/bump-extension-patch.mjs"
   },
   "devDependencies": {
-    "typescript": "^5.9.2"
+    "typescript": "^7.0.2"
   }
 }
