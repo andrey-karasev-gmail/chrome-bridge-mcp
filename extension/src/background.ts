@@ -8,7 +8,6 @@ import { drawIconImage, instanceConfig, instanceTitle } from "./identity.js";
 const DEFAULT_PORT = 9229;
 const RECONNECT_DELAY = 3000;
 const MAX_RECONNECT_DELAY = 60000;
-const STANDALONE_RETRY_DELAY = 60000;
 const KEEPALIVE_INTERVAL = 0.4; // minutes (24 seconds - under the 30s service worker timeout)
 const statusDots = { connecting: "#FF9800", connected: "#4CAF50", transaction: "#2196F3" };
 
@@ -31,7 +30,6 @@ let connected = false;
 let connecting = false;
 let consecutiveFailures = 0;
 let retryNotBefore = 0;
-let standaloneMode = false;
 
 // ─── Keep-Alive (prevents MV3 service worker termination) ───
 
@@ -50,13 +48,12 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 async function getWsUrl(): Promise<string> {
   const config = await instanceConfig;
-  standaloneMode = !config;
   if (config) {
     if (config.shortSessionId) void chrome.action.setTitle({ title: instanceTitle(config) });
     return config.url;
   }
   const { wsPort } = await chrome.storage.local.get({ wsPort: DEFAULT_PORT });
-  return `ws://localhost:${wsPort}`;
+  return `ws://127.0.0.1:${wsPort}/standalone`;
 }
 
 async function isServerAvailable(url: string): Promise<boolean> {
@@ -78,20 +75,9 @@ async function isServerAvailable(url: string): Promise<boolean> {
   }
 }
 
-// Reconnect with backoff. The Dec 5 probe stops attempts while the server is
-// offline, but when the server is up and this extension has no instance
-// config (installed in a regular browser), the server closes every socket
-// with 1008 at once — there is no route for "/". Retrying that every 3 s
-// churns sockets until Chrome runs out of buffers and records
-// "net::ERR_NO_BUFFER_SPACE" as an extension error, so failed attempts back
-// off exponentially (cap 60 s) and a standalone extension retries slowly
-// from the start. A successful open resets the backoff, so a dropped
-// launched session still recovers in 3 s. The retryNotBefore guard also
-// keeps the 24 s keepalive alarm from short-circuiting a backoff.
+// Back off failed connections, including registration from older servers.
 function scheduleReconnect(): void {
-  const delay = standaloneMode
-    ? STANDALONE_RETRY_DELAY
-    : Math.min(RECONNECT_DELAY * 2 ** Math.max(0, consecutiveFailures - 1), MAX_RECONNECT_DELAY);
+  const delay = Math.min(RECONNECT_DELAY * 2 ** Math.max(0, consecutiveFailures - 1), MAX_RECONNECT_DELAY);
   retryNotBefore = Date.now() + delay;
   setTimeout(() => { void connect(); }, delay);
 }
@@ -117,14 +103,34 @@ async function connect(): Promise<void> {
       return;
     }
 
+    const config = await instanceConfig;
+    let registration: { type: "register"; session_id: string; browser: "chrome" | "edge" } | undefined;
+    if (!config) {
+      // One durable ID per extension installation (browser profile), shared
+      // by all its windows and preserved when the worker or server restarts.
+      const { standaloneSessionId } = await chrome.storage.local.get<{ standaloneSessionId?: string }>("standaloneSessionId");
+      const sessionId = standaloneSessionId ?? crypto.randomUUID();
+      if (!standaloneSessionId) await chrome.storage.local.set({ standaloneSessionId: sessionId });
+      registration = {
+        type: "register",
+        session_id: sessionId,
+        browser: /\bEdg\//.test(navigator.userAgent) ? "edge" : "chrome",
+      };
+    }
+
     const socket = new WebSocket(url);
     ws = socket;
 
-    socket.onopen = () => {
+    const markConnected = () => {
       connected = true;
       consecutiveFailures = 0;
       console.log("[chrome-bridge] Connected to MCP server");
       void updateIndicator("connected");
+    };
+
+    socket.onopen = () => {
+      if (registration) socket.send(JSON.stringify(registration));
+      else markConnected();
     };
 
     socket.onclose = () => {
@@ -142,6 +148,10 @@ async function connect(): Promise<void> {
     socket.onmessage = async (event) => {
       try {
         const msg = JSON.parse(event.data as string) as JsonRpcMessage;
+        if (registration && !connected) {
+          if (msg.type === "registered") markConnected();
+          return;
+        }
         if (msg.type === "pong") {
           return;
         }

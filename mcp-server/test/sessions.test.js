@@ -120,11 +120,16 @@ test("browser session routing across two clients on one MCP server and the confi
 
   await t.test("lists only the calling client's sessions", async () => {
     for (const [client, session] of [[alice, aliceSession], [bob, bobSession]]) {
-      assert.deepEqual(result(await call(client, "browser_list_sessions")), [{
+      const [firstTab] = result(await call(client, "browser_list_tabs", { session_id: session.session_id }));
+      const entries = result(await call(client, "browser_list_sessions"));
+      const title = session.headed ? entries[0]?.title : "Bridge login fixture";
+      assert.deepEqual(entries, [{
         session_id: session.session_id,
         instance_id: session.instance_id,
         browser,
-        url,
+        url: firstTab.url ?? null,
+        title,
+        first_tab: { tab_id: firstTab.id, title, url: firstTab.url ?? null },
         label: session.label,
         headed: session.headed,
       }]);
@@ -155,6 +160,9 @@ test("browser session routing across two clients on one MCP server and the confi
           success: true, tabId: identityTabs[0].id, windowId: workingTab.windowId,
         });
         await call(client, "browser_activate_tab", { ...page, tab_id: session.tab_id });
+        const [first] = result(await call(client, "browser_list_tabs", page));
+        const [entry] = result(await call(client, "browser_list_sessions"));
+        assert.deepEqual(entry.first_tab, { tab_id: first.id, title: first.title, url: first.url });
       } else {
         assert.equal(identityTabs.length, 0);
         const focus = result(await call(client, "browser_bring_to_front", page));
@@ -193,36 +201,46 @@ test("browser session routing across two clients on one MCP server and the confi
   });
 });
 
-test("extension draws connection and activity dots and clears them offline", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const badgeTexts = [];
+test("the installed extension registers before showing connected and reuses its profile ID", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const icons = [];
+  const storage = {};
+  const sent = [];
   const listener = { addListener() {} };
   let socket;
+  let resolveTabs;
+  const tabs = new Promise(resolve => { resolveTabs = resolve; });
   let serverAvailable = false;
 
   const globals = {
+    navigator: { userAgent: "Mozilla/5.0 Chrome/158.0.0.0 Edg/158.0.0.0" },
     chrome: {
       action: {
-        async setBadgeText({ text }) { badgeTexts.push(text); },
         async setIcon({ imageData }) { icons.push(imageData[16]); },
-        async setTitle() {},
+        async setBadgeText() {},
       },
       alarms: { create() {}, onAlarm: listener },
       runtime: {
         getURL: path => `chrome-extension://test/${path}`,
         onInstalled: listener, onStartup: listener, onMessage: listener,
       },
-      storage: { onChanged: listener },
+      storage: {
+        local: {
+          async get(key) { return typeof key === "string" ? { [key]: storage[key] } : key; },
+          async set(values) { Object.assign(storage, values); },
+        },
+        onChanged: listener,
+      },
+      tabs: { query: () => tabs },
     },
+    createImageBitmap: async () => ({}),
     OffscreenCanvas: class {
       getContext() {
         const fills = [];
         return {
-          scale() {}, beginPath() {}, roundRect() {}, arc() {}, stroke() {},
-          moveTo() {}, lineTo() {}, quadraticCurveTo() {},
+          scale() {}, drawImage() {}, beginPath() {}, arc() {}, stroke() {},
           fill() { fills.push(this.fillStyle); },
-          getImageData() { return fills; },
+          getImageData() { return fills.at(-1) ?? null; },
         };
       }
     },
@@ -230,8 +248,11 @@ test("extension draws connection and activity dots and clears them offline", asy
       static OPEN = 1;
       static CONNECTING = 0;
       readyState = 0;
-      constructor() { socket = this; }
-      send() {}
+      constructor(url) {
+        this.url = url;
+        socket = this;
+      }
+      send(data) { sent.push(JSON.parse(data)); }
     },
   };
   for (const [name, value] of Object.entries(globals)) {
@@ -240,11 +261,9 @@ test("extension draws connection and activity dots and clears them offline", asy
     t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
   }
 
-  const color = "hsl(135, 65%, 42%)";
   t.mock.method(globalThis, "fetch", async url => {
-    if (String(url).startsWith("chrome-extension:")) {
-      return Response.json({ url: "ws://127.0.0.1:9229/instance/test", color });
-    }
+    if (String(url).endsWith("/bridge-instance.json")) return new Response(null, { status: 404 });
+    if (String(url).startsWith("chrome-extension:")) return new Response();
     if (!serverAvailable) throw new Error("Server unavailable");
     return new Response();
   });
@@ -253,30 +272,38 @@ test("extension draws connection and activity dots and clears them offline", asy
 
   await import("../../extension/dist/scripts/background.js");
   await waitForWorker();
-  assert.deepEqual(icons.map(fills => fills.length === 2 ? fills[1] : null), ["#FF9800", "#FF9800", null]);
-  assert.deepEqual(icons.at(-1), [color]);
+  assert.equal(icons.at(-1), null);
+  assert.equal(socket, undefined);
 
   serverAvailable = true;
   t.mock.timers.tick(3000);
   await waitForWorker();
-  assert.deepEqual(icons.at(-1), [color, "#FF9800"]);
+  assert.equal(socket.url, "ws://127.0.0.1:9229/standalone");
   socket.readyState = 1;
   socket.onopen();
-  assert.deepEqual(icons.at(-1), [color, "#4CAF50"]);
+  assert.equal(icons.at(-1), "#FF9800");
+  assert.deepEqual(sent, [{ type: "register", session_id: storage.standaloneSessionId, browser: "edge" }]);
+  assert.match(storage.standaloneSessionId, /^[a-f0-9-]{36}$/);
+  await socket.onmessage({ data: '{"type":"registered"}' });
+  assert.equal(icons.at(-1), "#4CAF50");
 
-  await socket.onmessage({ data: '{"type":"pong"}' });
-  assert.deepEqual(icons.at(-1), [color, "#4CAF50"]);
-  await socket.onmessage({ data: '{"type":"notification"}' });
-  assert.deepEqual(icons.at(-1), [color, "#2196F3"]);
-  t.mock.timers.tick(499);
-  assert.deepEqual(icons.at(-1), [color, "#2196F3"]);
-  t.mock.timers.tick(1);
-  assert.deepEqual(icons.at(-1), [color, "#4CAF50"]);
+  const listing = socket.onmessage({ data: '{"id":1,"method":"listTabs","params":{}}' });
+  await waitForWorker();
+  assert.equal(icons.at(-1), "#2196F3");
+  resolveTabs([{ id: 42, title: "Open tab", url: "https://example.test", active: true, windowId: 1 }]);
+  await listing;
+  assert.deepEqual(sent[1], { id: 1, result: await tabs });
+  assert.equal(icons.at(-1), "#4CAF50");
 
-  await socket.onmessage({ data: '{"type":"notification"}' });
+  const firstSocket = socket;
   socket.readyState = 3;
   socket.onclose();
-  t.mock.timers.tick(500);
-  assert.deepEqual(icons.at(-1), [color]);
-  assert.deepEqual(badgeTexts, [""]);
+  await waitForWorker();
+  assert.equal(icons.at(-1), null);
+  t.mock.timers.tick(3000);
+  await waitForWorker();
+  assert.notEqual(socket, firstSocket);
+  socket.readyState = 1;
+  socket.onopen();
+  assert.deepEqual(sent[2], sent[0]);
 });

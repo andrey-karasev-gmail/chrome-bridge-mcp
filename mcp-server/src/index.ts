@@ -8,7 +8,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { connectSession, getSession, listSessions, sendToExtension, stopAllSessions, wsPort } from "./sessions.js";
+import { connectSession, getCurrentTab, getSession, listSessions, sendToExtension, stopAllSessions, wsPort } from "./sessions.js";
 
 import { configureVault } from "./vault.js";
 import { configureLogin } from "./login.js";
@@ -37,7 +37,7 @@ const PACKAGE_VERSION: string = (() => {
   }
 })();
 
-const sessionInput = { session_id: z.string().describe("Session ID returned by browser_connect") };
+const sessionInput = { session_id: z.string().describe("Session ID returned by browser_list_sessions or browser_connect") };
 const tabIdInput = z.number().int().describe("Tab ID within the session");
 const pageInput = { ...sessionInput, tab_id: tabIdInput.optional() };
 
@@ -56,30 +56,43 @@ function createMcpServer(): McpServer {
 // server instance, which is created once for each stdio or HTTP MCP session.
 const clientId = randomUUID();
 const sessionFor = (sessionId: string) => getSession(sessionId, clientId);
-const page = (sessionId: string, tabId: number | undefined, method: string, params: Record<string, unknown>, timeoutMs?: number) => {
+const page = async (sessionId: string, tabId: number | undefined, method: string, params: Record<string, unknown>, timeoutMs?: number) => {
   const session = sessionFor(sessionId);
-  const target = tabId ?? session.tabId;
+  const target = tabId ?? await getCurrentTab(session);
   if (target === undefined) throw new Error("No current tab. Supply tab_id or activate a tab in this session.");
   return sendToExtension(session, method, { ...params, tabId: target }, timeoutMs);
 };
 
+const openTab = async (sessionId: string, url?: string) => {
+  const session = sessionFor(sessionId);
+  const result = await sendToExtension(session, "newTab", { url }) as { tabId: number };
+  session.tabId = result.tabId;
+  return result;
+};
+
 server.tool(
   "browser_connect",
-  "Launch a new browser instance and open a session at the URL",
+  "Open a URL in the specified session. Launch a new browser only when the user supplies a URL without a session or a request to reuse an open browser. For an existing-browser request, list sessions and ask the user which session to use if they have not selected one. Pass that session_id to open the URL there.",
   {
     url: z.url(),
+    session_id: sessionInput.session_id.optional(),
     browser: z.string().optional().describe("Browser engine (default: chrome)"),
     profile: z.string().optional().describe("Template directory name under CHROME_BRIDGE_PROFILE_ROOT"),
     label: z.string().optional().describe("Display label for this browser instance"),
     headed: z.boolean().optional().describe("Show the browser window (default: CHROME_BRIDGE_HEADED=1, otherwise headless)"),
   },
-  async ({ url, browser = "chrome", profile, label, headed }) =>
-    textResult(await connectSession(url, browser, profile, clientId, { label, headed }))
+  async ({ url, session_id, browser = "chrome", profile, label, headed }) => {
+    if (session_id === undefined) return textResult(await connectSession(url, browser, profile, clientId, { label, headed }));
+    const session = sessionFor(session_id);
+    const { tabId } = await openTab(session_id, url);
+    const { instance_id, label: sessionLabel, headed: sessionHeaded } = session;
+    return textResult({ session_id, instance_id, tab_id: tabId, label: sessionLabel, headed: sessionHeaded });
+  }
 );
 
 server.tool(
   "browser_end_session",
-  "End a browser session and its browser instance",
+  "End a server-launched browser session and its browser instance",
   { ...sessionInput, graceful: z.boolean().optional() },
   async ({ session_id, graceful = false }) => {
     await sessionFor(session_id).stop(graceful);
@@ -89,9 +102,9 @@ server.tool(
 
 server.tool(
   "browser_list_sessions",
-  "List browser sessions visible to this MCP client",
+  "List all connected standalone Chrome and Edge sessions and this client's launched sessions, with IDs and each session's first tab's live title and URL. When opening a URL in an existing browser, ask the user which session to use unless they already selected one. Launch a new browser only for a URL supplied without a session or a request to reuse an open browser.",
   {},
-  async () => textResult(listSessions(clientId))
+  async () => textResult(await listSessions(clientId))
 );
 
 server.tool(
@@ -127,7 +140,7 @@ server.tool(
   { ...sessionInput, site: z.string() },
   async ({ session_id, site }) => {
     const session = sessionFor(session_id);
-    const tabId = session.tabId;
+    const tabId = await getCurrentTab(session);
     if (tabId === undefined) throw new Error("No current tab. Activate a tab in this session.");
     return textResult(await login(site, (method, params, timeout) =>
       page(session_id, tabId, method, params, timeout)));
@@ -281,12 +294,7 @@ server.tool(
   "browser_new_tab",
   "Open and activate a tab within the session",
   { ...sessionInput, url: z.string().optional() },
-  async ({ session_id, url }) => {
-    const session = sessionFor(session_id);
-    const result = await sendToExtension(session, "newTab", { url }) as { tabId: number };
-    session.tabId = result.tabId;
-    return textResult(result);
-  }
+  async ({ session_id, url }) => textResult(await openTab(session_id, url))
 );
 
 server.tool(
