@@ -7,6 +7,8 @@ import { drawIconImage, instanceConfig, instanceTitle } from "./identity.js";
 
 const DEFAULT_PORT = 9229;
 const RECONNECT_DELAY = 3000;
+const MAX_RECONNECT_DELAY = 60000;
+const STANDALONE_RETRY_DELAY = 60000;
 const KEEPALIVE_INTERVAL = 0.4; // minutes (24 seconds - under the 30s service worker timeout)
 const statusDots = { connecting: "#FF9800", connected: "#4CAF50", transaction: "#2196F3" };
 
@@ -27,6 +29,9 @@ type KeyModifiers = {
 let ws: WebSocket | null = null;
 let connected = false;
 let connecting = false;
+let consecutiveFailures = 0;
+let retryNotBefore = 0;
+let standaloneMode = false;
 
 // ─── Keep-Alive (prevents MV3 service worker termination) ───
 
@@ -45,6 +50,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 async function getWsUrl(): Promise<string> {
   const config = await instanceConfig;
+  standaloneMode = !config;
   if (config) {
     if (config.shortSessionId) void chrome.action.setTitle({ title: instanceTitle(config) });
     return config.url;
@@ -72,7 +78,28 @@ async function isServerAvailable(url: string): Promise<boolean> {
   }
 }
 
+// Reconnect with backoff. The Dec 5 probe stops attempts while the server is
+// offline, but when the server is up and this extension has no instance
+// config (installed in a regular browser), the server closes every socket
+// with 1008 at once — there is no route for "/". Retrying that every 3 s
+// churns sockets until Chrome runs out of buffers and records
+// "net::ERR_NO_BUFFER_SPACE" as an extension error, so failed attempts back
+// off exponentially (cap 60 s) and a standalone extension retries slowly
+// from the start. A successful open resets the backoff, so a dropped
+// launched session still recovers in 3 s. The retryNotBefore guard also
+// keeps the 24 s keepalive alarm from short-circuiting a backoff.
+function scheduleReconnect(): void {
+  const delay = standaloneMode
+    ? STANDALONE_RETRY_DELAY
+    : Math.min(RECONNECT_DELAY * 2 ** Math.max(0, consecutiveFailures - 1), MAX_RECONNECT_DELAY);
+  retryNotBefore = Date.now() + delay;
+  setTimeout(() => { void connect(); }, delay);
+}
+
 async function connect(): Promise<void> {
+  if (Date.now() < retryNotBefore) {
+    return;
+  }
   if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
     return;
   }
@@ -85,7 +112,8 @@ async function connect(): Promise<void> {
     if (!(await isServerAvailable(url))) {
       connected = false;
       void updateIndicator();
-      setTimeout(() => { void connect(); }, RECONNECT_DELAY);
+      consecutiveFailures++;
+      scheduleReconnect();
       return;
     }
 
@@ -94,6 +122,7 @@ async function connect(): Promise<void> {
 
     socket.onopen = () => {
       connected = true;
+      consecutiveFailures = 0;
       console.log("[chrome-bridge] Connected to MCP server");
       void updateIndicator("connected");
     };
@@ -102,7 +131,8 @@ async function connect(): Promise<void> {
       connected = false;
       console.log("[chrome-bridge] Disconnected, reconnecting...");
       void updateIndicator();
-      setTimeout(() => { void connect(); }, RECONNECT_DELAY);
+      consecutiveFailures++;
+      scheduleReconnect();
     };
 
     socket.onerror = () => {
@@ -138,7 +168,8 @@ async function connect(): Promise<void> {
     };
   } catch {
     void updateIndicator();
-    setTimeout(() => { void connect(); }, RECONNECT_DELAY);
+    consecutiveFailures++;
+    scheduleReconnect();
   } finally {
     connecting = false;
   }
