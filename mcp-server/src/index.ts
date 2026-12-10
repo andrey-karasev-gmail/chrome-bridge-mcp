@@ -6,9 +6,9 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { connectSession, getSession, listSessions, sendToExtension, stopAllSessions } from "./sessions.js";
+import { connectSession, getSession, listSessions, sendToExtension, stopAllSessions, wsPort } from "./sessions.js";
 
 import { configureVault } from "./vault.js";
 import { configureLogin } from "./login.js";
@@ -26,6 +26,17 @@ const HTTP_HOST = process.env.CHROME_BRIDGE_HTTP_HOST || "127.0.0.1";
 // Unset = no auth (local use). The token is compared in constant time.
 const HTTP_TOKEN = process.env.CHROME_BRIDGE_TOKEN || undefined;
 
+// Package version, shown on the start screen and reported as the MCP
+// server version so it is always clear which build is running.
+const PACKAGE_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")) as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
+
 const sessionInput = { session_id: z.string().describe("Session ID returned by browser_connect") };
 const tabIdInput = z.number().int().describe("Tab ID within the session");
 const pageInput = { ...sessionInput, tab_id: tabIdInput.optional() };
@@ -37,7 +48,7 @@ function textResult(result: unknown) {
 function createMcpServer(): McpServer {
   const server = new McpServer({
     name: "chrome-bridge",
-    version: "1.0.0",
+    version: PACKAGE_VERSION,
   });
 
 // Client names are descriptive metadata supplied by the peer, not an identity:
@@ -463,7 +474,7 @@ async function startHttpMode(): Promise<void> {
     httpServer.listen(HTTP_PORT, HTTP_HOST, () => resolve());
   });
   process.stderr.write(
-    `[chrome-bridge] MCP over Streamable HTTP listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp${HTTP_TOKEN ? " (Bearer auth enabled)" : " (no auth — set CHROME_BRIDGE_TOKEN to require it)"}\n`
+    `[chrome-bridge] v${PACKAGE_VERSION} MCP over Streamable HTTP listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp${HTTP_TOKEN ? " (Bearer auth enabled)" : " (no auth — set CHROME_BRIDGE_TOKEN to require it)"}\n`
   );
 }
 
@@ -478,6 +489,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 if (HTTP_PORT !== undefined) {
   await startHttpMode();
 } else {
+  // stderr only: stdout is the MCP channel in stdio mode.
+  process.stderr.write(`[chrome-bridge] v${PACKAGE_VERSION} MCP over stdio (extension ws on ws://127.0.0.1:${wsPort})\n`);
   const transport = new StdioServerTransport();
   process.stdin.once("end", () => {
     void stopAllSessions().then(() => process.exit(0), () => process.exit(1));
