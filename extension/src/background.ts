@@ -3,14 +3,12 @@
  * Connects to the MCP server's WebSocket and dispatches commands to content scripts.
  */
 
-import { drawIcon, instanceConfig, instanceTitle } from "./identity.js";
+import { drawIconImage, instanceConfig, instanceTitle } from "./identity.js";
 
 const DEFAULT_PORT = 9229;
 const RECONNECT_DELAY = 3000;
 const KEEPALIVE_INTERVAL = 0.4; // minutes (24 seconds - under the 30s service worker timeout)
-const MESSAGE_ACTIVITY_BADGE_MS = 500;
-const statusDots = { connecting: "#FF9800", connected: "#4CAF50", activity: "#2196F3" };
-let iconColor = "#455A64";
+const statusDots = { connecting: "#FF9800", connected: "#4CAF50", transaction: "#2196F3" };
 
 type JsonRpcMessage = {
   id?: number;
@@ -29,7 +27,6 @@ type KeyModifiers = {
 let ws: WebSocket | null = null;
 let connected = false;
 let connecting = false;
-let messageBadgeResetTimer: number | null = null;
 
 // ─── Keep-Alive (prevents MV3 service worker termination) ───
 
@@ -49,7 +46,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 async function getWsUrl(): Promise<string> {
   const config = await instanceConfig;
   if (config) {
-    iconColor = config.color ?? iconColor;
     if (config.shortSessionId) void chrome.action.setTitle({ title: instanceTitle(config) });
     return config.url;
   }
@@ -82,13 +78,13 @@ async function connect(): Promise<void> {
   }
 
   connecting = true;
-  updateIndicator("connecting");
+  void updateIndicator("connecting");
   try {
     const url = await getWsUrl();
-    updateIndicator("connecting");
+    void updateIndicator("connecting");
     if (!(await isServerAvailable(url))) {
       connected = false;
-      updateIndicator();
+      void updateIndicator();
       setTimeout(() => { void connect(); }, RECONNECT_DELAY);
       return;
     }
@@ -99,17 +95,13 @@ async function connect(): Promise<void> {
     socket.onopen = () => {
       connected = true;
       console.log("[chrome-bridge] Connected to MCP server");
-      updateIndicator("connected");
+      void updateIndicator("connected");
     };
 
     socket.onclose = () => {
       connected = false;
-      if (messageBadgeResetTimer !== null) {
-        clearTimeout(messageBadgeResetTimer);
-        messageBadgeResetTimer = null;
-      }
       console.log("[chrome-bridge] Disconnected, reconnecting...");
-      updateIndicator();
+      void updateIndicator();
       setTimeout(() => { void connect(); }, RECONNECT_DELAY);
     };
 
@@ -124,54 +116,80 @@ async function connect(): Promise<void> {
           return;
         }
 
-        flashMessageActivityBadge();
         const { id, method, params } = msg;
         let result: unknown;
 
+        // Blue dot for the whole transaction, not a fixed-length flash.
+        void updateIndicator("transaction");
         try {
           result = await handleMethod(method, params);
           if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, result }));
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, error: message }));
+        } finally {
+          if (connected && ws && ws.readyState === WebSocket.OPEN) {
+            void updateIndicator("connected");
+          }
         }
       } catch (err) {
         console.error("[chrome-bridge] Message handling error:", err);
       }
     };
   } catch {
-    updateIndicator();
+    void updateIndicator();
     setTimeout(() => { void connect(); }, RECONNECT_DELAY);
   } finally {
     connecting = false;
   }
 }
 
-function updateIndicator(status?: keyof typeof statusDots): void {
-  const imageData: Record<number, ImageData> = {};
-  for (const size of [16, 32]) {
-    const ctx = new OffscreenCanvas(size, size).getContext("2d")!;
-    drawIcon(ctx, size, iconColor, status ? statusDots[status] : undefined);
-    imageData[size] = ctx.getImageData(0, 0, size, size);
+// The toolbar icon is Andrey's icon with a small status dot in the corner:
+// one version per state — disconnected (no dot), connecting (orange),
+// connected (green), transaction (blue, while a command is being handled).
+// The label colour is not used on the icon anymore.
+const ICON_SIZES = [16, 32] as const;
+const ICON_FILES: Record<(typeof ICON_SIZES)[number], string> = {
+  16: "icons/icon16.png",
+  32: "icons/icon48.png",
+};
+
+let baseIconsPromise: Promise<Map<number, ImageBitmap>> | null = null;
+function loadBaseIcons(): Promise<Map<number, ImageBitmap>> {
+  if (!baseIconsPromise) {
+    baseIconsPromise = (async () => {
+      const icons = new Map<number, ImageBitmap>();
+      for (const size of ICON_SIZES) {
+        const response = await fetch(chrome.runtime.getURL(ICON_FILES[size]));
+        icons.set(size, await createImageBitmap(await response.blob()));
+      }
+      return icons;
+    })();
   }
-  void chrome.action.setIcon({ imageData }).catch((error) => {
-    console.error("[chrome-bridge] Could not update action icon:", error);
-  });
+  return baseIconsPromise;
 }
 
-function flashMessageActivityBadge(): void {
-  updateIndicator("activity");
+const iconByStatus = new Map<string, Record<number, ImageData>>();
 
-  if (messageBadgeResetTimer !== null) {
-    clearTimeout(messageBadgeResetTimer);
-  }
-
-  messageBadgeResetTimer = setTimeout(() => {
-    messageBadgeResetTimer = null;
-    if (connected && ws && ws.readyState === WebSocket.OPEN) {
-      updateIndicator("connected");
+async function updateIndicator(status?: keyof typeof statusDots): Promise<void> {
+  try {
+    const base = await loadBaseIcons();
+    const key = status ?? "disconnected";
+    let imageData = iconByStatus.get(key);
+    if (!imageData) {
+      imageData = {};
+      for (const size of ICON_SIZES) {
+        const canvas = new OffscreenCanvas(size, size);
+        const ctx = canvas.getContext("2d")!;
+        drawIconImage(ctx, size, base.get(size)!, status ? statusDots[status] : undefined);
+        imageData[size] = ctx.getImageData(0, 0, size, size);
+      }
+      iconByStatus.set(key, imageData);
     }
-  }, MESSAGE_ACTIVITY_BADGE_MS);
+    await chrome.action.setIcon({ imageData });
+  } catch (error) {
+    console.error("[chrome-bridge] Could not update action icon:", error);
+  }
 }
 
 // ─── Method Handlers ─────────────────────────────────────────

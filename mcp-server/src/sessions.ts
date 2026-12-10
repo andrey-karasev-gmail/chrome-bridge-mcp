@@ -34,7 +34,7 @@ type Session = {
 const sessions = new Map<string, Session>();
 const routes = new Map<string, Session>();
 const pendingBySocket = new WeakMap<WebSocket, Map<number, PendingRequest>>();
-const wsPort = Number(process.env.CHROME_BRIDGE_PORT || 9229);
+export const wsPort = Number(process.env.CHROME_BRIDGE_PORT || 9229);
 const wss = new WebSocketServer({ host: "127.0.0.1", port: wsPort });
 let requestId = 0;
 

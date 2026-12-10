@@ -13,6 +13,16 @@ export const instanceConfig = fetch(chrome.runtime.getURL("bridge-instance.json"
 export const instanceTitle = ({ label, shortSessionId }: InstanceConfig) =>
   `Bridge - ${label} - ${shortSessionId}`;
 
+function drawDot(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, dot: string): void {
+  ctx.beginPath();
+  ctx.arc(12.5, 3.5, 2, 0, 2 * Math.PI);
+  ctx.fillStyle = dot;
+  ctx.fill();
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1.25;
+  ctx.stroke();
+}
+
 export function drawIcon(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   size: number, color: string, dot?: string): void {
   ctx.scale(size / 16, size / 16);
@@ -33,10 +43,18 @@ export function drawIcon(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderin
   ctx.stroke();
 
   if (dot) {
-    ctx.beginPath();
-    ctx.arc(12.5, 3.5, 2, 0, 2 * Math.PI);
-    ctx.fillStyle = dot;
-    ctx.fill();
-    ctx.stroke();
+    drawDot(ctx, dot);
+  }
+}
+
+// Toolbar icon: Andrey's icon with a small status dot in the corner.
+// The label colour is not used here; the dot is the only state signal.
+export function drawIconImage(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  size: number, image: ImageBitmap, dot?: string): void {
+  ctx.scale(size / 16, size / 16);
+  ctx.drawImage(image, 0, 0, 16, 16);
+
+  if (dot) {
+    drawDot(ctx, dot);
   }
 }
