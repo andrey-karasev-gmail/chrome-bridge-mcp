@@ -24,12 +24,13 @@ type Session = {
   browser: Browser;
   label: string;
   headed: boolean;
-  url: string;
-  ownerId: string;
+  ownerId?: string;
   tabId?: number;
   socket?: WebSocket;
   stop: (graceful: boolean) => Promise<void>;
 };
+
+type BrowserTab = { id: number; title?: string; url?: string };
 
 const sessions = new Map<string, Session>();
 const routes = new Map<string, Session>();
@@ -39,19 +40,47 @@ const wss = new WebSocketServer({ host: "127.0.0.1", port: wsPort });
 let requestId = 0;
 
 wss.on("connection", (socket, request) => {
-  const session = routes.get(request.url ?? "");
-  if (!session || session.socket?.readyState === WebSocket.OPEN) {
+  const standalone = request.url === "/standalone";
+  let session = routes.get(request.url ?? "");
+  // Ordinary web pages must not be able to register via the loopback listener.
+  const extensionOrigin = /^chrome-extension:\/\/[a-p]{32}$/.test(request.headers.origin ?? "");
+  if (standalone ? !extensionOrigin : !session || session.socket?.readyState === WebSocket.OPEN) {
     socket.close(1008);
     return;
   }
 
-  session.socket = socket;
+  const registrationTimeout = standalone ? setTimeout(() => socket.terminate(), 5000) : undefined;
+  if (session) session.socket = socket;
   const pending = new Map<number, PendingRequest>();
   pendingBySocket.set(socket, pending);
 
   socket.on("message", (data) => {
     try {
       const message = JSON.parse(data.toString());
+      if (!session) {
+        const { type, session_id, browser } = message;
+        if (type !== "register" || typeof session_id !== "string" ||
+            !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(session_id) ||
+            (browser !== "chrome" && browser !== "edge") || sessions.has(session_id)) {
+          socket.close(1008);
+          return;
+        }
+        // The extension persists this UUID per profile. Disconnects remove the
+        // live entry, while reconnects keep the same externally usable ID.
+        session = {
+          session_id,
+          instance_id: `${browser}:${session_id}`,
+          browser,
+          label: `${browser}-${session_id.slice(0, 8)}`,
+          headed: true,
+          socket,
+          stop: async () => { throw new Error("Close this browser directly to end its standalone session."); },
+        };
+        sessions.set(session_id, session);
+        clearTimeout(registrationTimeout);
+        socket.send(JSON.stringify({ type: "registered" }));
+        return;
+      }
       if (message.type === "ping") {
         socket.send(JSON.stringify({ type: "pong" }));
         return;
@@ -65,25 +94,52 @@ wss.on("connection", (socket, request) => {
   });
   socket.on("error", () => socket.terminate());
   socket.on("close", () => {
-    if (session.socket === socket) session.socket = undefined;
+    clearTimeout(registrationTimeout);
+    if (session?.socket === socket) {
+      session.socket = undefined;
+      if (standalone) sessions.delete(session.session_id);
+    }
     for (const request of pending.values()) {
       request.reject(new Error("Session extension disconnected"));
     }
   });
 });
 
+function isVisible(session: Session, ownerId: string): boolean {
+  return session.ownerId === undefined || session.ownerId === ownerId;
+}
+
 export function getSession(sessionId: string, ownerId: string): Session {
   const session = sessions.get(sessionId);
-  if (!session || session.ownerId !== ownerId) {
+  if (!session || !isVisible(session, ownerId)) {
     throw new Error("Unknown session_id");
   }
   return session;
 }
 
-export function listSessions(ownerId: string) {
-  return Array.from(sessions.values())
-    .filter((session) => session.ownerId === ownerId)
-    .map(({ session_id, instance_id, browser, url, label, headed }) => ({ session_id, instance_id, browser, url, label, headed }));
+async function listTabs(session: Session): Promise<BrowserTab[]> {
+  return await sendToExtension(session, "listTabs", {}, 5000) as BrowserTab[];
+}
+
+export async function getCurrentTab(session: Session): Promise<number | undefined> {
+  if (session.ownerId !== undefined) return session.tabId;
+  // Chrome tab IDs are native to the connected profile. Routing by session
+  // first keeps overlapping tab IDs in different browsers independent.
+  const tabs = await listTabs(session);
+  return tabs.find(({ id }) => id === session.tabId)?.id ?? tabs[0]?.id;
+}
+
+export async function listSessions(ownerId: string) {
+  const visible = Array.from(sessions.values()).filter((session) => isVisible(session, ownerId));
+  const entries = await Promise.all(visible.map(async (session) => {
+    const { session_id, instance_id, browser, label, headed } = session;
+    const [tab] = await listTabs(session).catch(() => []);
+    const title = tab?.title ?? null;
+    const url = tab?.url ?? null;
+    const first_tab = tab ? { tab_id: tab.id, title, url } : null;
+    return { session_id, instance_id, browser, label, headed, title, url, first_tab };
+  }));
+  return entries.filter(({ session_id }, index) => sessions.get(session_id) === visible[index]);
 }
 
 export function sendToExtension(session: Session, method: string, params: Record<string, unknown>, timeoutMs = 30000): Promise<unknown> {
@@ -334,7 +390,7 @@ export async function connectSession(url: string, browser: string, profile: stri
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     })();
 
-    session = { session_id: sessionId, instance_id: `${browser}:${pid}`, browser, url, ownerId, label, headed, stop };
+    session = { session_id: sessionId, instance_id: `${browser}:${pid}`, browser, ownerId, label, headed, stop };
     routes.set(route, session);
     void exit.then(() => stop(false)).catch(() => {
       process.stderr.write(`[chrome-bridge] ${name} session cleanup failed\n`);
