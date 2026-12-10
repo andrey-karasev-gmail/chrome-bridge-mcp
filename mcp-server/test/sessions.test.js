@@ -202,7 +202,7 @@ test("browser session routing across two clients on one MCP server and the confi
 });
 
 test("the installed extension registers before showing connected and reuses its profile ID", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const icons = [];
   const storage = {};
   const sent = [];
@@ -217,6 +217,7 @@ test("the installed extension registers before showing connected and reuses its 
     chrome: {
       action: {
         async setIcon({ imageData }) { icons.push(imageData[16]); },
+        async setBadgeText() {},
       },
       alarms: { create() {}, onAlarm: listener },
       runtime: {
