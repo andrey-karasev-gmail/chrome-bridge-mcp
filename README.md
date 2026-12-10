@@ -213,6 +213,23 @@ Example generic MCP config:
 }
 ```
 
+## Already-open browser sessions
+
+Load or reload the built extension in each Chrome or Edge profile you want to
+use. Point its Settings page to the same WebSocket port as the MCP server.
+Each profile registers one session across all its windows. The session ID
+persists across disconnects and restarts while the extension's local storage
+persists.
+
+Call `browser_list_sessions` to see connected profiles and any browser sessions
+launched by your own MCP client. Each entry includes the first tab from the live
+`browser_list_tabs` result, with its tab ID, title, and URL. An empty tab list or
+an unavailable tab query yields `first_tab: null`. Use `session_id` to route
+browser tools to that profile and the listed `tab_id` to target an exact tab.
+To open a new tab in the selected profile, call `browser_connect` with both
+`url` and `session_id`. To remove a standalone session, close the browser profile
+or disable the extension.
+
 ## Launched browser sessions
 
 Use `browser_connect` with a URL to start an isolated Chrome or Edge session.
@@ -297,6 +314,7 @@ AI calls: browser_screenshot({ savePath: "/tmp/current-page.png" })
 - The WebSocket connection is unencrypted (plain `ws://`) but only accepts local connections
 - The extension requests broad permissions (`activeTab`, `tabs`, `scripting`, `debugger`) because it needs to interact with any page
 - The `debugger` permission is used only for `browser_evaluate` (JavaScript execution)
+- Every MCP client connected to the same server can see and control its standalone browser profiles. Connect only clients you trust.
 - HTTP mode binds loopback (`127.0.0.1`) by default; when exposing it through a tunnel, always set `CHROME_BRIDGE_TOKEN` — without it, anyone reaching the endpoint can drive your logged-in browser
 
 ## Development
