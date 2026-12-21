@@ -30,13 +30,13 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "ws": "^8.21.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ws": "^8.23.3",
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
-    "tsx": "^4.23.15"
+    "tsx": "^4.23.16"
   }
 }
